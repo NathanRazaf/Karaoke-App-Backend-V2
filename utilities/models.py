@@ -103,19 +103,20 @@ def create_karaoke_item(username, video_url, title, is_completed=False):
     }
 
 
-def create_karaoke_session(title, admin_password, items=None, mongo_db=None):
+def create_karaoke_session(title, admin_password, access_code=None, items=None, mongo_db=None):
     """Helper function to create a karaoke session"""
     now = datetime.now()
     expires_at = now + timedelta(hours=24)
 
-    # Generate unique access code if mongo_db is provided
-    if mongo_db is not None:
-        access_code = generate_access_code(mongo_db)
-    else:
-        # Fallback for cases where mongo_db is not available (like tests)
-        # Generate a random code without uniqueness check
-        characters = string.ascii_uppercase + string.digits
-        access_code = ''.join(random.choices(characters, k=6))
+    if not access_code:
+        # Generate unique access code if mongo_db is provided
+        if mongo_db is not None:
+            access_code = generate_access_code(mongo_db)
+        else:
+            # Fallback for cases where mongo_db is not available (like tests)
+            # Generate a random code without uniqueness check
+            characters = string.ascii_uppercase + string.digits
+            access_code = ''.join(random.choices(characters, k=6))
 
     return {
         "title": title,

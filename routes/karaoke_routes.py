@@ -152,22 +152,45 @@ def create_session():
 
         mongo = get_mongo()
 
-        # Retry logic for unique access code generation
-        max_retries = 5
+        access_code = data.get("access_code", "").strip().upper()
+
         new_session = None
         result = None
-        for attempt in range(max_retries):
-            try:
-                new_session = create_karaoke_session(title, password, mongo_db=mongo.db)
-                result = mongo.db.karaoke.insert_one(new_session)
-                break
-            except DuplicateKeyError:
-                if attempt == max_retries - 1:
-                    return jsonify({
-                        "success": False,
-                        "error": "Unable to generate unique access code. Please try again."
-                    }), 500
-                continue
+
+        if not access_code:
+            # Retry logic for unique access code generation
+            max_retries = 5
+            for attempt in range(max_retries):
+                try:
+                    new_session = create_karaoke_session(title, password, mongo_db=mongo.db)
+                    result = mongo.db.karaoke.insert_one(new_session)
+                    break
+                except DuplicateKeyError:
+                    if attempt == max_retries - 1:
+                        return jsonify({
+                            "success": False,
+                            "error": "Unable to generate unique access code. Please try again."
+                        }), 500
+                    continue
+        else:
+            # Validate access code format
+            if len(access_code) != 6:
+                return jsonify({
+                    "success": False,
+                    "error": "Access code must be 6 characters"
+                }), 400
+
+            # Check if access code already exists
+            existing_session = mongo.db.karaoke.find_one({"access_code": access_code})
+            if existing_session:
+                return jsonify({
+                    "success": False,
+                    "error": "Access code already exists"
+                }), 400
+
+            new_session = create_karaoke_session(title, password, access_code=access_code, mongo_db=mongo.db)
+            # Insert the new session into the database
+            result = mongo.db.karaoke.insert_one(new_session)
 
         return jsonify({
             "success": True,
