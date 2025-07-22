@@ -11,7 +11,7 @@ KARAOKE_SCHEMA = {
         "properties": {
             "title": {
                 "bsonType": "string",
-                "minLength": 1,
+                "minLength": 1, 
                 "maxLength": 100,
                 "description": "Title of the karaoke session"
             },
@@ -76,8 +76,8 @@ KARAOKE_SCHEMA = {
 
 
 def generate_access_code(mongo_db, max_attempts=100):
-    """Generate a unique 6-character access code"""
-    characters = string.ascii_uppercase + string.digits
+    """Generate a unique 6-character access code with only numbers"""
+    characters = string.digits
 
     for _ in range(max_attempts):
         # Generate a 6-character code
