@@ -1,7 +1,8 @@
-FROM python:3.13.2-alpine3.21@sha256:323a717dc4a010fee21e3f1aac738ee10bb485de4e7593ce242b36ee48d6b352
+FROM python:3.14-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 EXPOSE 5000
-CMD ["python", "app.py"]
+# init_db creates the unique access-code and 24h expiry indexes; safe to repeat
+CMD ["sh", "-c", "flask init_db && exec gunicorn --bind 0.0.0.0:${PORT:-5000} app:app"]

@@ -1,13 +1,17 @@
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()  # must run before the routes import: they read API keys at import time
+
 from flask import Flask
 from flask_cors import CORS
 from pymongo.errors import ConnectionFailure
-from dotenv import load_dotenv
 
 from utilities.db import init_db
 from routes.karaoke_item_routes import karaoke_item_bp
 from routes.karaoke_routes import karaoke_bp
 
-load_dotenv()
 app = Flask(__name__)
 
 CORS(app)
@@ -57,4 +61,4 @@ def test_connection():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=os.getenv("FLASK_DEBUG") == "1")
