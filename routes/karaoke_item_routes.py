@@ -1,111 +1,15 @@
-from datetime import datetime, timedelta, timezone
-
-import requests
 from flask import Blueprint, request, jsonify
 from bson import ObjectId
 from pymongo.errors import PyMongoError
 
-from utilities.api_key_manager import APIKeyManager
 from utilities.models import create_karaoke_item, live_session
-import re
 from utilities.db import get_mongo
 from utilities.orderer import reorder_items
 from utilities.security import admin_required, rate_limit
+from utilities.youtube import YouTubeUnavailable, extract_video_id, get_video, search_video, video_url
 
-SEARCH_CACHE_LIFETIME = timedelta(days=7)
-
-api_key_manager = APIKeyManager()
 # Create blueprint for karaoke item routes
 karaoke_item_bp = Blueprint('karaoke_items', __name__)
-
-
-def validate_youtube_url(url):
-    """Validate if URL is a valid YouTube URL"""
-    youtube_patterns = [
-        r'https?://(?:www\.)?youtube\.com/watch\?v=[\w-]+',
-        r'https?://(?:www\.)?youtu\.be/[\w-]+',
-        r'https?://(?:www\.)?youtube\.com/embed/[\w-]+',
-    ]
-    return any(re.match(pattern, url) for pattern in youtube_patterns)
-
-def extract_video_id(url):
-    """
-    Extract video ID from a YouTube URL.
-    Supports common formats like 'https://www.youtube.com/watch?v=abc123' or 'https://youtu.be/abc123'.
-    Returns the video ID as a string or None if invalid.
-    """
-    patterns = [
-        r'(?:v=|\/)([0-9A-Za-z_-]{11}).*',  # Standard watch URL
-        r'youtu\.be\/([0-9A-Za-z_-]{11})',   # Shortened URL
-        r'embed\/([0-9A-Za-z_-]{11})'        # Embed URL
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            return match.group(1)
-    return None
-
-def get_video_details(video_id):
-    """
-    Fetch video details (title) from YouTube API for a given video ID.
-    Returns a dict {'title': 'Video Title'} or None on failure/no results.
-    """
-    if not video_id:
-        return None
-    url = "https://www.googleapis.com/youtube/v3/videos"
-    params = {
-        "part": "snippet",
-        "id": video_id,
-        "key": api_key_manager.get_key()
-    }
-    try:
-        response = requests.get(url, params=params, timeout=5)
-        response.raise_for_status()
-        data = response.json()
-        if data.get("items") and len(data["items"]) > 0:
-            return {"title": data["items"][0]["snippet"]["title"]}
-        return None
-    except (requests.RequestException, ValueError):
-        return None  # Handle API errors, network issues, or invalid JSON
-
-def search_youtube_video(title, artist=""):
-    """
-    Search for a YouTube karaoke video using the title and optional artist.
-    Returns a tuple (video_url, video_title) for the first result, or None if no results or errors.
-    Results are cached for a week, because each real search uses up scarce daily quota.
-    """
-    query = " ".join(f"{title} {artist} karaoke".split())
-    cache = get_mongo().db.youtube_cache
-    cached = cache.find_one({"_id": query.casefold()})
-    if cached:
-        return cached["video_url"], cached["title"]
-
-    url = "https://www.googleapis.com/youtube/v3/search"
-    params = {
-        "part": "snippet",
-        "q": query,
-        "type": "video",
-        "maxResults": 1,
-        "key": api_key_manager.get_key()
-    }
-    try:
-        response = requests.get(url, params=params, timeout=5)
-        response.raise_for_status()
-        data = response.json()
-        if data.get("items") and len(data["items"]) > 0:
-            item = data["items"][0]
-            video_id = item["id"]["videoId"]
-            video_title = item["snippet"]["title"]
-            video_url = f"https://www.youtube.com/watch?v={video_id}"
-            cache.replace_one({"_id": query.casefold()}, {
-                "video_url": video_url,
-                "title": video_title,
-                "expires_at": datetime.now(timezone.utc) + SEARCH_CACHE_LIFETIME
-            }, upsert=True)
-            return video_url, video_title
-        return None
-    except (requests.RequestException, ValueError):
-        return None  # Handle API errors, network issues, or invalid JSON
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/items", methods=["GET"])
@@ -174,14 +78,14 @@ def add_item(session_id):
 
         # Validate required fields
         username = data.get("username", "").strip()
-        video_url = data.get("video_url", "").strip()
+        link = data.get("video_url", "").strip()
         title = data.get("title", "").strip()
         artist = data.get("artist", "").strip()
 
-        if not all([username, title]):
+        if not username or not (title or link):
             return jsonify({
                 "success": False,
-                "error": "Username and title are required"
+                "error": "Username and a song title or YouTube link are required"
             }), 400
 
         # Validate field lengths (existing)
@@ -203,65 +107,6 @@ def add_item(session_id):
                 "error": "Artist must be 200 characters or less"
             }), 400
 
-        # New logic: Process video_url and title with API integration
-        final_video_url = video_url
-
-        if final_video_url:
-            # If URL is provided, validate and fetch title
-            if validate_youtube_url(final_video_url):
-                video_id = extract_video_id(final_video_url)
-                if video_id:
-                    video_details = get_video_details(video_id)
-                    if video_details:
-                        final_title = video_details["title"]  # Override title
-                    else:
-                        # Fallback to search if details fetch fails
-                        search_result = search_youtube_video(title, artist)
-                        if search_result:
-                            final_video_url, final_title = search_result
-                        else:
-                            return jsonify({
-                                "success": False,
-                                "error": "No valid video found for the given URL, title, and artist"
-                            }), 404
-                else:
-                    # Invalid video ID, fallback to search
-                    search_result = search_youtube_video(title, artist)
-                    if search_result:
-                        final_video_url, final_title = search_result
-                    else:
-                        return jsonify({
-                            "success": False,
-                            "error": "No valid video found for the given URL, title, and artist"
-                        }), 404
-            else:
-                # Invalid URL, fallback to search
-                search_result = search_youtube_video(title, artist)
-                if search_result:
-                    final_video_url, final_title = search_result
-                else:
-                    return jsonify({
-                        "success": False,
-                        "error": "No valid video found for the given URL, title, and artist"
-                    }), 404
-        else:
-            # No URL provided, perform search
-            search_result = search_youtube_video(title, artist)
-            if search_result:
-                final_video_url, final_title = search_result
-            else:
-                return jsonify({
-                    "success": False,
-                    "error": "No valid video found for the given title and artist"
-                }), 404
-
-        # Final validation: Ensure we have a valid URL after processing
-        if not validate_youtube_url(final_video_url):
-            return jsonify({
-                "success": False,
-                "error": "Unable to obtain a valid YouTube URL"
-            }), 400
-
         mongo = get_mongo()
 
         # Check if session exists
@@ -272,8 +117,29 @@ def add_item(session_id):
                 "error": "Session not found"
             }), 404
 
-        # Create item with final values
-        new_item = create_karaoke_item(username, final_video_url, final_title)
+        if link:
+            # A link names the exact video, so it never costs a search
+            video_id = extract_video_id(link)
+            if not video_id:
+                return jsonify({
+                    "success": False,
+                    "error": "That doesn't look like a link to a YouTube video"
+                }), 400
+            video = get_video(video_id)
+            if not video:
+                return jsonify({
+                    "success": False,
+                    "error": "That YouTube video doesn't exist or is private"
+                }), 404
+        else:
+            video = search_video(title, artist)
+            if not video:
+                return jsonify({
+                    "success": False,
+                    "error": "No video found for that title and artist"
+                }), 404
+
+        new_item = create_karaoke_item(username, video["video_url"], video["title"])
 
         result = mongo.db.karaoke.update_one(
             live_session(session_id),
@@ -300,6 +166,11 @@ def add_item(session_id):
             "data": new_item,
             "message": "Item added successfully"
         }), 201
+    except YouTubeUnavailable as e:
+        return jsonify({
+            "success": False,
+            "error": str(e)
+        }), 503
     except PyMongoError as e:
         return jsonify({
             "success": False,
@@ -414,18 +285,19 @@ def update_item(session_id, item_id):
             update_fields["items.$.username"] = username
 
         if "video_url" in data:
-            video_url = data["video_url"].strip()
-            if not video_url:
+            link = data["video_url"].strip()
+            if not link:
                 return jsonify({
                     "success": False,
                     "error": "Video URL cannot be empty"
                 }), 400
-            if not validate_youtube_url(video_url):
+            video_id = extract_video_id(link)
+            if not video_id:
                 return jsonify({
                     "success": False,
                     "error": "Please provide a valid YouTube URL"
                 }), 400
-            update_fields["items.$.video_url"] = video_url
+            update_fields["items.$.video_url"] = video_url(video_id)
 
         if "title" in data:
             title = data["title"].strip()

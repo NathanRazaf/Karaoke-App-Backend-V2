@@ -26,7 +26,7 @@ def fake_youtube(url, params=None, timeout=None):
         items = [{"id": {"videoId": "8leAAwMIigI"}, "snippet": {"title": RICK_ROLL}}]
     else:
         items = [{"id": {"videoId": "abcdefghijk"}, "snippet": {"title": params["q"]}}]
-    return Mock(json=lambda: {"items": items})
+    return Mock(status_code=200, json=lambda: {"items": items})
 
 
 class BaseKaraokeTestCase(unittest.TestCase):
@@ -51,10 +51,10 @@ class BaseKaraokeTestCase(unittest.TestCase):
     def setUp(self):
         security._windows.clear()  # every test starts with fresh rate limits
 
-        patcher = patch("routes.karaoke_item_routes.requests.get", side_effect=fake_youtube)
+        patcher = patch("utilities.youtube.requests.get", side_effect=fake_youtube)
         self.youtube = patcher.start()
         self.addCleanup(patcher.stop)
-        key_patcher = patch("routes.karaoke_item_routes.api_key_manager.get_key", return_value="test-key")
+        key_patcher = patch("utilities.youtube.api_key_manager.get_key", return_value="test-key")
         key_patcher.start()
         self.addCleanup(key_patcher.stop)
 
