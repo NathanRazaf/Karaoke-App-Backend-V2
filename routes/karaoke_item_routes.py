@@ -2,7 +2,7 @@ from flask import Blueprint, request, jsonify
 from bson import ObjectId
 from pymongo.errors import PyMongoError
 
-from utilities.models import create_karaoke_item, live_session
+from utilities.models import create_karaoke_item, is_valid_new_id, live_session
 from utilities.db import get_mongo
 from utilities.orderer import reorder_items
 from utilities.security import admin_required, rate_limit, too_many_requests
@@ -11,6 +11,18 @@ from utilities.youtube import TooManySearches, YouTubeUnavailable, extract_video
 
 # Create blueprint for karaoke item routes
 karaoke_item_bp = Blueprint('karaoke_items', __name__)
+
+
+def find_item(session, item_id):
+    return next((item for item in session["items"] if item["id"] == item_id), None) if session else None
+
+
+def item_added(item):
+    return jsonify({
+        "success": True,
+        "data": item,
+        "message": "Item added successfully"
+    }), 201
 
 
 @karaoke_item_bp.route("/songs/suggestions", methods=["GET"])
@@ -94,6 +106,12 @@ def add_item(session_id):
 
         # Validate required fields
         username = data.get("username", "").strip()
+        item_id = data.get("id")
+        if not is_valid_new_id(item_id):
+            return jsonify({
+                "success": False,
+                "error": "Invalid item ID format"
+            }), 400
         link = data.get("video_url", "").strip()
         title = data.get("title", "").strip()
         artist = data.get("artist", "").strip()
@@ -133,6 +151,10 @@ def add_item(session_id):
                 "error": "Session not found"
             }), 404
 
+        # An earlier try of this same request got through, but its answer got lost
+        if earlier := find_item(session, item_id):
+            return item_added(earlier)
+
         if link:
             # A link names the exact video, so it never costs a search
             video_id = extract_video_id(link)
@@ -155,14 +177,17 @@ def add_item(session_id):
                     "error": "No video found for that title and artist"
                 }), 404
 
-        new_item = create_karaoke_item(username, video["video_url"], video["title"])
+        new_item = create_karaoke_item(username, video["video_url"], video["title"], item_id=item_id)
 
         result = mongo.db.karaoke.update_one(
-            live_session(session_id),
+            {**live_session(session_id), "items.id": {"$ne": new_item["id"]}},
             {"$push": {"items": new_item}}
         )
 
         if result.modified_count == 0:
+            # Two tries of the same request at the same moment: the other one was first
+            if earlier := find_item(mongo.db.karaoke.find_one(live_session(session_id)), new_item["id"]):
+                return item_added(earlier)
             return jsonify({
                 "success": False,
                 "error": "Failed to add item to session"
@@ -177,11 +202,7 @@ def add_item(session_id):
             }), 500
 
         # Return with overridden values
-        return jsonify({
-            "success": True,
-            "data": new_item,
-            "message": "Item added successfully"
-        }), 201
+        return item_added(new_item)
     except TooManySearches as e:
         return too_many_requests(e.wait, "Too many song searches from this network. "
                                          "Pasting a YouTube link still works.")
@@ -346,7 +367,8 @@ def update_item(session_id, item_id):
             {"$set": update_fields}
         )
 
-        if result.modified_count == 0:
+        # Not modified_count: repeating an update that already worked is fine
+        if result.matched_count == 0:
             return jsonify({
                 "success": False,
                 "error": "Failed to update item"

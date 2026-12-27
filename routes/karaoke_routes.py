@@ -2,7 +2,8 @@ from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify
 from bson import ObjectId
 from pymongo.errors import PyMongoError, DuplicateKeyError
-from utilities.models import create_karaoke_session, is_admin_password, is_guessable, live_session, public_session, MAX_PASSWORD_LENGTH
+from utilities.models import create_karaoke_session, is_admin_password, is_guessable, is_valid_new_id, live_session, \
+    public_session, MAX_PASSWORD_LENGTH
 from utilities.db import get_mongo
 from utilities.security import admin_required, hit, issue_admin_token, rate_limit, session_key, too_many_requests
 
@@ -93,6 +94,14 @@ def get_session_by_code(access_code):
         }), 500
 
 
+def session_created(session):
+    return jsonify({
+        "success": True,
+        "data": {"id": str(session["_id"]), **public_session(session)},
+        "message": "Session created successfully"
+    }), 201
+
+
 @karaoke_bp.route("/sessions", methods=["POST"])
 @rate_limit("create-session", 10, 3600)
 def create_session():
@@ -136,20 +145,33 @@ def create_session():
 
         mongo = get_mongo()
 
-        access_code = data.get("access_code", "").strip().upper()
+        session_id = data.get("id")
+        if not is_valid_new_id(session_id):
+            return jsonify({
+                "success": False,
+                "error": "Invalid session ID format"
+            }), 400
 
-        new_session = None
-        result = None
+        def already_created():
+            """The session from an earlier try of this same request, whose answer got lost"""
+            return session_id and mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+
+        if earlier := already_created():
+            return session_created(earlier)
+
+        access_code = data.get("access_code", "").strip().upper()
 
         if not access_code:
             # Retry logic for unique access code generation
             max_retries = 5
             for attempt in range(max_retries):
                 try:
-                    new_session = create_karaoke_session(title, password, mongo.db)
-                    result = mongo.db.karaoke.insert_one(new_session)
+                    new_session = create_karaoke_session(title, password, mongo.db, session_id=session_id)
+                    mongo.db.karaoke.insert_one(new_session)
                     break
                 except DuplicateKeyError:
+                    if earlier := already_created():
+                        return session_created(earlier)
                     if attempt == max_retries - 1:
                         return jsonify({
                             "success": False,
@@ -178,22 +200,19 @@ def create_session():
                     "error": "Access code already exists"
                 }), 400
 
-            new_session = create_karaoke_session(title, password, mongo.db, access_code=access_code)
-            # Insert the new session into the database
-            result = mongo.db.karaoke.insert_one(new_session)
+            new_session = create_karaoke_session(title, password, mongo.db, access_code=access_code,
+                                                 session_id=session_id)
+            try:
+                mongo.db.karaoke.insert_one(new_session)
+            except DuplicateKeyError:
+                if earlier := already_created():
+                    return session_created(earlier)
+                return jsonify({
+                    "success": False,
+                    "error": "Access code already exists"
+                }), 400
 
-        return jsonify({
-            "success": True,
-            "data": {
-                "id": str(result.inserted_id),
-                "title": title,
-                "access_code": new_session["access_code"],
-                "created_at": new_session["created_at"].isoformat(),
-                "expires_at": new_session["expires_at"].isoformat(),
-                "items": []
-            },
-            "message": "Session created successfully"
-        }), 201
+        return session_created(new_session)
     except PyMongoError as e:
         return jsonify({
             "success": False,

@@ -87,6 +87,11 @@ KARAOKE_SCHEMA = {
 }
 
 
+def is_valid_new_id(value):
+    """Pages may choose the ID of what they create, so that a repeated request can be recognised"""
+    return value is None or (isinstance(value, str) and ObjectId.is_valid(value))
+
+
 def is_guessable(code):
     """Codes that someone guessing would try first: 111111, 121212, 123123, 123456, 654321..."""
     return len(set(code)) <= 2 or code[:3] == code[3:] or code in "01234567890" or code in "09876543210"
@@ -103,10 +108,10 @@ def generate_access_code(mongo_db, max_attempts=100):
     raise ValueError("Unable to generate unique access code after maximum attempts")
 
 
-def create_karaoke_item(username, video_url, title, is_completed=False):
+def create_karaoke_item(username, video_url, title, is_completed=False, item_id=None):
     """Helper function to create a karaoke item"""
     return {
-        "id": str(ObjectId()),
+        "id": item_id or str(ObjectId()),
         "username": username,
         "video_url": video_url,
         "title": title,
@@ -131,7 +136,7 @@ def public_session(session):
     }
 
 
-def create_karaoke_session(title, admin_password, mongo_db, access_code=None, items=None):
+def create_karaoke_session(title, admin_password, mongo_db, access_code=None, items=None, session_id=None):
     """Helper function to create a karaoke session"""
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(hours=24)
@@ -140,6 +145,7 @@ def create_karaoke_session(title, admin_password, mongo_db, access_code=None, it
         access_code = generate_access_code(mongo_db)
 
     return {
+        "_id": ObjectId(session_id),  # a new one if there is none
         "title": title,
         "admin_password_hash": password_hasher.hash(admin_password),
         "created_at": now,
