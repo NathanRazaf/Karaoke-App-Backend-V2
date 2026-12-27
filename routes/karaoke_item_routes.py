@@ -6,10 +6,27 @@ from utilities.models import create_karaoke_item, live_session
 from utilities.db import get_mongo
 from utilities.orderer import reorder_items
 from utilities.security import admin_required, rate_limit
-from utilities.youtube import YouTubeUnavailable, extract_video_id, get_video, search_video, video_url
+from utilities.youtube import YouTubeUnavailable, extract_video_id, get_video, search_video, \
+    suggest_songs, video_url
 
 # Create blueprint for karaoke item routes
 karaoke_item_bp = Blueprint('karaoke_items', __name__)
+
+
+@karaoke_item_bp.route("/songs/suggestions", methods=["GET"])
+@rate_limit("suggestions", 600, 60)
+def get_suggestions():
+    """Suggest known songs while a guest types. Never contacts YouTube."""
+    try:
+        return jsonify({
+            "success": True,
+            "data": suggest_songs(request.args.get("q", "")[:200])
+        })
+    except PyMongoError as e:
+        return jsonify({
+            "success": False,
+            "error": f"Database error: {str(e)}"
+        }), 500
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/items", methods=["GET"])

@@ -44,6 +44,7 @@ def init_db_command():
         # Create TTL index for automatic expiration after 24 hours
         mongo.db.karaoke.create_index("expires_at", expireAfterSeconds=0)
         mongo.db.youtube_cache.create_index("expires_at", expireAfterSeconds=0)
+        mongo.db.songs.create_index("expires_at", expireAfterSeconds=0)
     except ConnectionFailure:
         print("Failed to connect to MongoDB. Make sure MongoDB is running.")
 

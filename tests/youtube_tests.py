@@ -1,6 +1,6 @@
 import requests
 
-from base_tests import RICK_ROLL, BaseKaraokeTestCase
+from base_tests import RICK_ROLL, BaseKaraokeTestCase, mongo
 from utilities.youtube import extract_video_id
 
 ID = "dQw4w9WgXcQ"
@@ -82,6 +82,46 @@ class YouTubeTestCase(BaseKaraokeTestCase):
             response = self.add(video_url=f"https://youtu.be/{ID}")
         self.assert_response_error(response, 503)
         self.assertNotIn("test-key", response.get_data(as_text=True) + str(logs.output))
+
+    def suggest(self, text):
+        response = self.app.get("/api/songs/suggestions", query_string={"q": text})
+        return self.assert_response_success(response)["data"]
+
+    def test_suggestions_match_loosely_and_never_call_youtube(self):
+        self.add(title="D\u00e9j\u00e0 Vu", artist="Beyonc\u00e9")
+        self.add(title="Don't Stop Believin'", artist="Journey")
+        self.youtube.reset_mock()
+        for text in ("deja", "BEYONCE deja vu", "d\u00e9j\u00e0 beyonc"):
+            self.assertEqual([s["title"] for s in self.suggest(text)], ["D\u00e9j\u00e0 Vu Beyonc\u00e9 karaoke"], text)
+        for text in ("dont stop", "don\u2019t stop", "journey believin"):
+            self.assertEqual(len(self.suggest(text)), 1, text)
+        for text in ("", "d", "abba", "deja abba", ".*", "$ne", "\x00", "(((", "ourney"):
+            self.assertEqual(self.suggest(text), [], repr(text))
+        self.youtube.assert_not_called()
+
+    def test_suggestions_contain_only_song_details(self):
+        self.app.post(f"/api/sessions/{self.session_id}/items", json={"username": "SecretSinger", "title": "Africa"})
+        found = self.suggest("africa")
+        self.assertEqual(len(found), 1)
+        self.assertEqual(set(found[0]), {"title", "video_url"})
+        # Not even stored: no singer, session or count that could leak later
+        self.assertEqual(set(mongo.db.songs.find_one()), {"_id", "title", "video_url", "search", "expires_at"})
+        self.assertNotIn("SecretSinger", str(list(mongo.db.songs.find())))
+        self.assertEqual(self.suggest("SecretSinger") + self.suggest("Test Karaoke Session"), [])
+
+    def test_unlisted_videos_and_renamed_songs_are_not_suggested(self):
+        item = self.assert_response_success(self.add(video_url="https://youtu.be/unlisted_id"), 201)["data"]
+        self.assertEqual(self.suggest("never gonna"), [])
+        self.app.put(f"/api/sessions/{self.session_id}/items/{item['id']}", json={"title": "Private joke"},
+                     headers=self.admin_headers(self.session_id))
+        self.assertEqual(self.suggest("private joke"), [])
+
+    def test_picking_a_suggestion_calls_youtube_at_most_once(self):
+        self.add(video_url=f"https://youtu.be/{ID}")
+        self.youtube.reset_mock()
+        song = self.suggest("never gonna")[0]
+        self.assertEqual(self.assert_response_success(self.add(**song), 201)["data"]["title"], RICK_ROLL)
+        self.youtube.assert_not_called()
 
 
 if __name__ == "__main__":

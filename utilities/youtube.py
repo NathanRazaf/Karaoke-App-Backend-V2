@@ -2,6 +2,7 @@
 import html
 import logging
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -11,6 +12,8 @@ from utilities.api_key_manager import APIKeyManager
 from utilities.db import get_mongo
 
 SEARCH_CACHE_LIFETIME = timedelta(days=7)
+SONG_LIFETIME = timedelta(days=30)  # YouTube's terms: refresh or delete stored data after 30 days
+MAX_SUGGESTIONS = 5
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
 
 api_key_manager = APIKeyManager()
@@ -64,12 +67,47 @@ def _call(endpoint, **params):
         raise YouTubeUnavailable("YouTube isn't responding right now. Please try again.") from None
 
 
+def _search_words(text):
+    """Lower-case words without accents or punctuation, so "beyonce" finds "Beyoncé" """
+    text = unicodedata.normalize("NFKD", text.casefold())
+    text = "".join(c for c in text if not unicodedata.combining(c) and c not in "'\u2019")
+    return re.findall(r"\w+", text)
+
+
+def _remember_song(video_id, video):
+    """Keep a public video for suggestions. Nothing about who added it, or where, is stored."""
+    get_mongo().db.songs.replace_one({"_id": video_id}, {
+        **video,
+        "search": " ".join(_search_words(video["title"])),
+        "expires_at": datetime.now(timezone.utc) + SONG_LIFETIME
+    }, upsert=True)
+
+
+def suggest_songs(text):
+    """Songs we already know whose title contains every word of the text (the last may be unfinished)"""
+    words = _search_words(text)[:10]
+    if len("".join(words)) < 2:
+        return []
+    # ponytail: scans the whole collection; use a search index if it grows past ~100k songs
+    return list(get_mongo().db.songs.find(
+        {"$and": [{"search": {"$regex": f"(^| ){word}"}} for word in words]},
+        {"_id": 0, "title": 1, "video_url": 1}
+    ).limit(MAX_SUGGESTIONS))
+
+
 def get_video(video_id):
     """Look up one video. Returns {"title", "video_url"}, or None if it doesn't exist or is private."""
-    items = _call("videos", part="snippet", id=video_id)
+    known = get_mongo().db.songs.find_one({"_id": video_id})
+    if known:
+        return {"title": known["title"], "video_url": known["video_url"]}
+
+    items = _call("videos", part="snippet,status", id=video_id)
     if not items:
         return None
-    return {"title": items[0]["snippet"]["title"], "video_url": video_url(video_id)}
+    video = {"title": items[0]["snippet"]["title"], "video_url": video_url(video_id)}
+    if items[0]["status"]["privacyStatus"] == "public":  # an unlisted video isn't ours to suggest
+        _remember_song(video_id, video)
+    return video
 
 
 def search_video(title, artist=""):
@@ -93,4 +131,5 @@ def search_video(title, artist=""):
     cache.replace_one({"_id": query.casefold()}, {
         **video, "expires_at": datetime.now(timezone.utc) + SEARCH_CACHE_LIFETIME
     }, upsert=True)
+    _remember_song(items[0]["id"]["videoId"], video)
     return video
