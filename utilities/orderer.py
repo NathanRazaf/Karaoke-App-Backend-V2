@@ -6,37 +6,16 @@ def assert_correct_order(items, check_duplicate_titles=True):
     """Assert that items are in the correct order based on criteria"""
 
     # Rule 1: Fairness constraint - A user should not sing if there are upcoming songs
-    # from users who have sung strictly less than them
-
-    # First, let's simulate the session progression
-    user_sing_counts = {}
-
-    # Initialize all users with 0 counts
+    # from users who have sung strictly less than them. That is the same as saying: going
+    # through the queue, "how often has this user sung before" never goes down.
+    user_sing_counts = defaultdict(int)
+    previous_count = 0
     for item in items:
-        username = item['username']
-        if username not in user_sing_counts:
-            user_sing_counts[username] = 0
-
-    # Now simulate the session song by song
-    for current_index, current_item in enumerate(items):
-        current_user = current_item['username']
-
-        # Before this user sings, check if it's fair
-        current_user_count = user_sing_counts[current_user]
-
-        # Look at remaining songs (after current position) to see who still wants to sing
-        remaining_songs = items[current_index + 1:]
-        remaining_users = set(item['username'] for item in remaining_songs)
-
-        # Check fairness: current user should not sing if there are users in the remaining
-        # songs who have sung strictly less than the current user
-        for remaining_user in remaining_users:
-            remaining_user_count = user_sing_counts[remaining_user]
-            if remaining_user_count < current_user_count:
-                return False
-
-        # Now this user sings (increment their count)
-        user_sing_counts[current_user] += 1
+        count = user_sing_counts[item['username']]
+        if count < previous_count:
+            return False
+        previous_count = count
+        user_sing_counts[item['username']] += 1
 
     if not check_duplicate_titles:
         return True

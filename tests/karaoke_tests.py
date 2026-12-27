@@ -1,4 +1,8 @@
-from base_tests import BaseKaraokeTestCase
+from datetime import datetime, timedelta, timezone
+
+from bson import ObjectId
+
+from base_tests import BaseKaraokeTestCase, mongo
 
 
 class KaraokeSessionTestCase(BaseKaraokeTestCase):
@@ -15,13 +19,8 @@ class KaraokeSessionTestCase(BaseKaraokeTestCase):
         self.assertIn('id', data['data'])
 
     def test_create_multiple_sessions(self):
-        """Test creating multiple sessions and listing them"""
-        self.create_karaoke_session(1)
-        self.create_karaoke_session(2)
-
-        response = self.app.get("/api/sessions")
-        data = self.assert_response_success(response)
-        self.assertEqual(len(data['data']), 2)
+        """Test creating multiple sessions"""
+        self.assertNotEqual(self.create_karaoke_session(1), self.create_karaoke_session(2))
 
     def test_get_karaoke_session(self):
         """Test retrieving a specific karaoke session"""
@@ -37,7 +36,7 @@ class KaraokeSessionTestCase(BaseKaraokeTestCase):
 
         response = self.app.put(f"/api/sessions/{session_id}", json={
             "title": "Updated Karaoke Session 1"
-        })
+        }, headers=self.admin_headers(session_id))
         data = self.assert_response_success(response)
         self.assertEqual(data['data']['title'], "Updated Karaoke Session 1")
 
@@ -45,7 +44,7 @@ class KaraokeSessionTestCase(BaseKaraokeTestCase):
         """Test deleting a karaoke session"""
         session_id = self.create_karaoke_session(1)
 
-        response = self.app.delete(f"/api/sessions/{session_id}")
+        response = self.app.delete(f"/api/sessions/{session_id}", headers=self.admin_headers(session_id))
         self.assert_response_success(response)
 
         # Confirm session is deleted
@@ -65,6 +64,29 @@ class KaraokeSessionTestCase(BaseKaraokeTestCase):
             "title": "x" * 101
         })
         self.assert_response_error(response, 400)
+
+    def test_session_times_are_utc_and_last_24_hours(self):
+        """Times carry a UTC offset, are correct, and are exactly 24 hours apart"""
+        session_id = self.create_karaoke_session(1)
+        data = self.assert_response_success(self.app.get(f"/api/sessions/{session_id}"))['data']
+        created = datetime.fromisoformat(data['created_at'])
+        expires = datetime.fromisoformat(data['expires_at'])
+        self.assertEqual(created.utcoffset(), timedelta(0))
+        self.assertLess(abs(datetime.now(timezone.utc) - created), timedelta(seconds=10))
+        self.assertEqual(expires - created, timedelta(hours=24))
+
+    def test_expired_session_is_gone_before_mongodb_deletes_it(self):
+        """An expired session is rejected even while it is still in the database"""
+        session_id = self.create_karaoke_session(1)
+        headers = self.admin_headers(session_id)
+        code = self.app.get(f"/api/sessions/{session_id}").get_json()['data']['access_code']
+        mongo.db.karaoke.update_one({"_id": ObjectId(session_id)}, {"$set": {
+            "expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)}})
+
+        self.assert_response_error(self.app.get(f"/api/sessions/{session_id}"), 404)
+        self.assert_response_error(self.app.get(f"/api/sessions/by-code/{code}"), 404)
+        self.assert_response_error(self.app.get(f"/api/sessions/{session_id}/items"), 404)
+        self.assert_response_error(self.app.delete(f"/api/sessions/{session_id}", headers=headers), 401)
 
     def test_get_nonexistent_session(self):
         """Test getting a session that doesn't exist"""

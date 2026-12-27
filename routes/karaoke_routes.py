@@ -1,39 +1,16 @@
+from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify
 from bson import ObjectId
 from pymongo.errors import PyMongoError, DuplicateKeyError
-from utilities.models import create_karaoke_session
+from utilities.models import create_karaoke_session, is_admin_password, is_guessable, is_valid_new_id, live_session, \
+    public_session, MAX_PASSWORD_LENGTH
 from utilities.db import get_mongo
+from utilities.security import admin_required, hit, issue_admin_token, rate_limit, session_key, too_many_requests
+
+WRONG_CODE_LIMIT = (40, 600)  # wrong codes, seconds
 
 # Create blueprint for karaoke session routes
 karaoke_bp = Blueprint('karaoke', __name__)
-
-
-@karaoke_bp.route("/sessions", methods=["GET"])
-def list_sessions():
-    """Get all karaoke sessions"""
-    try:
-        mongo = get_mongo()
-        sessions = list(mongo.db.karaoke.find().sort("created_at", -1))
-
-        # Convert ObjectId to string for JSON serialization
-        for session in sessions:
-            session['_id'] = str(session['_id'])
-
-        return jsonify({
-            "success": True,
-            "data": sessions,
-            "count": len(sessions)
-        })
-    except PyMongoError as e:
-        return jsonify({
-            "success": False,
-            "error": f"Database error: {str(e)}"
-        }), 500
-    except Exception as e:
-        return jsonify({
-            "success": False,
-            "error": f"Unexpected error: {str(e)}"
-        }), 500
 
 
 @karaoke_bp.route("/sessions/<session_id>", methods=["GET"])
@@ -47,7 +24,7 @@ def get_session(session_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -55,10 +32,9 @@ def get_session(session_id):
                 "error": "Session not found"
             }), 404
 
-        session['_id'] = str(session['_id'])
         return jsonify({
             "success": True,
-            "data": session
+            "data": public_session(session)
         })
     except PyMongoError as e:
         return jsonify({
@@ -83,26 +59,28 @@ def get_session_by_code(access_code):
                 "error": "Access code must be 6 characters"
             }), 400
 
+        # The code is all a guest needs, so wrong ones are limited. Right ones never count, which
+        # lets a whole room join from one address. Pages that are already open use the session ID.
+        wait = hit("wrong-code", *WRONG_CODE_LIMIT, count=False)
+        if wait:
+            return too_many_requests(wait, "Too many wrong codes from this network.")
+
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"access_code": access_code.upper()})
+        session = mongo.db.karaoke.find_one({
+            "access_code": access_code.upper(),
+            "expires_at": {"$gt": datetime.now(timezone.utc)}
+        })
 
         if not session:
+            hit("wrong-code", *WRONG_CODE_LIMIT)
             return jsonify({
                 "success": False,
                 "error": "Session not found with this access code"
             }), 404
 
-        session['_id'] = str(session['_id'])
-
-        # Convert datetime objects to ISO format strings
-        if 'created_at' in session and session['created_at']:
-            session['created_at'] = session['created_at'].isoformat()
-        if 'expires_at' in session and session['expires_at']:
-            session['expires_at'] = session['expires_at'].isoformat()
-
         return jsonify({
             "success": True,
-            "data": session
+            "data": public_session(session)
         })
     except PyMongoError as e:
         return jsonify({
@@ -116,7 +94,16 @@ def get_session_by_code(access_code):
         }), 500
 
 
+def session_created(session):
+    return jsonify({
+        "success": True,
+        "data": {"id": str(session["_id"]), **public_session(session)},
+        "message": "Session created successfully"
+    }), 201
+
+
 @karaoke_bp.route("/sessions", methods=["POST"])
+@rate_limit("create-session", 10, 3600)
 def create_session():
     """Create a new karaoke session"""
     try:
@@ -144,6 +131,12 @@ def create_session():
                 "error": "Admin password is required"
             }), 400
 
+        if len(password) > MAX_PASSWORD_LENGTH:
+            return jsonify({
+                "success": False,
+                "error": f"Admin password must be {MAX_PASSWORD_LENGTH} characters or less"
+            }), 400
+
         if len(title) > 100:
             return jsonify({
                 "success": False,
@@ -152,20 +145,33 @@ def create_session():
 
         mongo = get_mongo()
 
-        access_code = data.get("access_code", "").strip().upper()
+        session_id = data.get("id")
+        if not is_valid_new_id(session_id):
+            return jsonify({
+                "success": False,
+                "error": "Invalid session ID format"
+            }), 400
 
-        new_session = None
-        result = None
+        def already_created():
+            """The session from an earlier try of this same request, whose answer got lost"""
+            return session_id and mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+
+        if earlier := already_created():
+            return session_created(earlier)
+
+        access_code = data.get("access_code", "").strip().upper()
 
         if not access_code:
             # Retry logic for unique access code generation
             max_retries = 5
             for attempt in range(max_retries):
                 try:
-                    new_session = create_karaoke_session(title, password, mongo_db=mongo.db)
-                    result = mongo.db.karaoke.insert_one(new_session)
+                    new_session = create_karaoke_session(title, password, mongo.db, session_id=session_id)
+                    mongo.db.karaoke.insert_one(new_session)
                     break
                 except DuplicateKeyError:
+                    if earlier := already_created():
+                        return session_created(earlier)
                     if attempt == max_retries - 1:
                         return jsonify({
                             "success": False,
@@ -180,6 +186,12 @@ def create_session():
                     "error": "Access code must be 6 characters"
                 }), 400
 
+            if is_guessable(access_code):
+                return jsonify({
+                    "success": False,
+                    "error": "That access code is too easy to guess. Please choose another."
+                }), 400
+
             # Check if access code already exists
             existing_session = mongo.db.karaoke.find_one({"access_code": access_code})
             if existing_session:
@@ -188,22 +200,19 @@ def create_session():
                     "error": "Access code already exists"
                 }), 400
 
-            new_session = create_karaoke_session(title, password, access_code=access_code, mongo_db=mongo.db)
-            # Insert the new session into the database
-            result = mongo.db.karaoke.insert_one(new_session)
+            new_session = create_karaoke_session(title, password, mongo.db, access_code=access_code,
+                                                 session_id=session_id)
+            try:
+                mongo.db.karaoke.insert_one(new_session)
+            except DuplicateKeyError:
+                if earlier := already_created():
+                    return session_created(earlier)
+                return jsonify({
+                    "success": False,
+                    "error": "Access code already exists"
+                }), 400
 
-        return jsonify({
-            "success": True,
-            "data": {
-                "id": str(result.inserted_id),
-                "title": title,
-                "access_code": new_session["access_code"],
-                "created_at": new_session["created_at"].isoformat(),
-                "expires_at": new_session["expires_at"].isoformat(),
-                "items": []
-            },
-            "message": "Session created successfully"
-        }), 201
+        return session_created(new_session)
     except PyMongoError as e:
         return jsonify({
             "success": False,
@@ -216,7 +225,56 @@ def create_session():
         }), 500
 
 
+@karaoke_bp.route("/sessions/<session_id>/login", methods=["POST"])
+@rate_limit("login-ip", 5, 60)
+@rate_limit("login-session", 50, 3600, key=session_key)  # still holds if IPs are rotated or faked
+def admin_login(session_id):
+    """Exchange the admin password for a temporary admin token"""
+    try:
+        if not ObjectId.is_valid(session_id):
+            return jsonify({
+                "success": False,
+                "error": "Invalid session ID format"
+            }), 400
+
+        data = request.get_json(silent=True)
+        password = data.get("password") if isinstance(data, dict) else None
+        if not isinstance(password, str) or not password.strip():
+            return jsonify({
+                "success": False,
+                "error": "Admin password is required"
+            }), 400
+
+        mongo = get_mongo()
+        session = mongo.db.karaoke.find_one(live_session(session_id))
+        if not session:
+            return jsonify({
+                "success": False,
+                "error": "Session not found"
+            }), 404
+
+        password = password.strip()
+        if len(password) > MAX_PASSWORD_LENGTH or \
+                not is_admin_password(session, password):
+            return jsonify({
+                "success": False,
+                "error": "Incorrect admin password"
+            }), 401
+
+        token, expires_at = issue_admin_token(session)
+        return jsonify({
+            "success": True,
+            "data": {"token": token, "expires_at": expires_at.isoformat()}
+        })
+    except PyMongoError as e:
+        return jsonify({
+            "success": False,
+            "error": f"Database error: {str(e)}"
+        }), 500
+
+
 @karaoke_bp.route("/sessions/<session_id>", methods=["PUT"])
+@admin_required
 def update_session(session_id):
     """Update a karaoke session"""
     try:
@@ -250,7 +308,7 @@ def update_session(session_id):
 
         mongo = get_mongo()
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id)},
+            live_session(session_id),
             {"$set": {"title": title}}
         )
 
@@ -261,12 +319,11 @@ def update_session(session_id):
             }), 404
 
         # Get updated session
-        updated_session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
-        updated_session['_id'] = str(updated_session['_id'])
+        updated_session = mongo.db.karaoke.find_one(live_session(session_id))
 
         return jsonify({
             "success": True,
-            "data": updated_session,
+            "data": public_session(updated_session),
             "message": "Session updated successfully"
         })
     except PyMongoError as e:
@@ -282,6 +339,7 @@ def update_session(session_id):
 
 
 @karaoke_bp.route("/sessions/<session_id>", methods=["DELETE"])
+@admin_required
 def delete_session(session_id):
     """Delete a karaoke session"""
     try:
@@ -292,7 +350,7 @@ def delete_session(session_id):
             }), 400
 
         mongo = get_mongo()
-        result = mongo.db.karaoke.delete_one({"_id": ObjectId(session_id)})
+        result = mongo.db.karaoke.delete_one(live_session(session_id))
 
         if result.deleted_count == 0:
             return jsonify({

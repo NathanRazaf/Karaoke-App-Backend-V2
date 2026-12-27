@@ -1,97 +1,44 @@
-import requests
 from flask import Blueprint, request, jsonify
 from bson import ObjectId
 from pymongo.errors import PyMongoError
 
-from utilities.api_key_manager import APIKeyManager
-from utilities.models import create_karaoke_item
-import re
+from utilities.models import create_karaoke_item, is_valid_new_id, live_session
 from utilities.db import get_mongo
 from utilities.orderer import reorder_items
+from utilities.security import admin_required, rate_limit, too_many_requests
+from utilities.youtube import TooManySearches, YouTubeUnavailable, extract_video_id, get_video, \
+    search_video, suggest_songs, video_url
 
-api_key_manager = APIKeyManager()
 # Create blueprint for karaoke item routes
 karaoke_item_bp = Blueprint('karaoke_items', __name__)
 
 
-def validate_youtube_url(url):
-    """Validate if URL is a valid YouTube URL"""
-    youtube_patterns = [
-        r'https?://(?:www\.)?youtube\.com/watch\?v=[\w-]+',
-        r'https?://(?:www\.)?youtu\.be/[\w-]+',
-        r'https?://(?:www\.)?youtube\.com/embed/[\w-]+',
-    ]
-    return any(re.match(pattern, url) for pattern in youtube_patterns)
+def find_item(session, item_id):
+    return next((item for item in session["items"] if item["id"] == item_id), None) if session else None
 
-def extract_video_id(url):
-    """
-    Extract video ID from a YouTube URL.
-    Supports common formats like 'https://www.youtube.com/watch?v=abc123' or 'https://youtu.be/abc123'.
-    Returns the video ID as a string or None if invalid.
-    """
-    patterns = [
-        r'(?:v=|\/)([0-9A-Za-z_-]{11}).*',  # Standard watch URL
-        r'youtu\.be\/([0-9A-Za-z_-]{11})',   # Shortened URL
-        r'embed\/([0-9A-Za-z_-]{11})'        # Embed URL
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            return match.group(1)
-    return None
 
-def get_video_details(video_id):
-    """
-    Fetch video details (title) from YouTube API for a given video ID.
-    Returns a dict {'title': 'Video Title'} or None on failure/no results.
-    """
-    if not video_id:
-        return None
-    url = "https://www.googleapis.com/youtube/v3/videos"
-    params = {
-        "part": "snippet",
-        "id": video_id,
-        "key": api_key_manager.get_key()
-    }
+def item_added(item):
+    return jsonify({
+        "success": True,
+        "data": item,
+        "message": "Item added successfully"
+    }), 201
+
+
+@karaoke_item_bp.route("/songs/suggestions", methods=["GET"])
+@rate_limit("suggestions", 600, 60)
+def get_suggestions():
+    """Suggest known songs while a guest types. Never contacts YouTube."""
     try:
-        response = requests.get(url, params=params, timeout=5)
-        response.raise_for_status()
-        data = response.json()
-        if data.get("items") and len(data["items"]) > 0:
-            return {"title": data["items"][0]["snippet"]["title"]}
-        return None
-    except (requests.RequestException, ValueError):
-        return None  # Handle API errors, network issues, or invalid JSON
-
-def search_youtube_video(title, artist=""):
-    """
-    Search for a YouTube karaoke video using the title and optional artist.
-    Returns a tuple (video_url, video_title) for the first result, or None if no results or errors.
-    """
-    query = f"{title} {artist} karaoke".strip()
-    if not query:
-        return None
-    url = "https://www.googleapis.com/youtube/v3/search"
-    params = {
-        "part": "snippet",
-        "q": query,
-        "type": "video",
-        "maxResults": 1,
-        "key": api_key_manager.get_key()
-    }
-    try:
-        response = requests.get(url, params=params, timeout=5)
-        response.raise_for_status()
-        data = response.json()
-        if data.get("items") and len(data["items"]) > 0:
-            item = data["items"][0]
-            video_id = item["id"]["videoId"]
-            video_title = item["snippet"]["title"]
-            video_url = f"https://www.youtube.com/watch?v={video_id}"
-            return video_url, video_title
-        return None
-    except (requests.RequestException, ValueError):
-        return None  # Handle API errors, network issues, or invalid JSON
+        return jsonify({
+            "success": True,
+            "data": suggest_songs(request.args.get("q", "")[:200])
+        })
+    except PyMongoError as e:
+        return jsonify({
+            "success": False,
+            "error": f"Database error: {str(e)}"
+        }), 500
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/items", methods=["GET"])
@@ -105,7 +52,7 @@ def get_items(session_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -139,6 +86,7 @@ def get_items(session_id):
         }), 500
 
 @karaoke_item_bp.route("/sessions/<session_id>/items", methods=["POST"])
+@rate_limit("add-song", 120, 60)  # loose: real YouTube searches have their own limit in search_video
 def add_item(session_id):
     """Add a new karaoke item to a session"""
     try:
@@ -158,14 +106,20 @@ def add_item(session_id):
 
         # Validate required fields
         username = data.get("username", "").strip()
-        video_url = data.get("video_url", "").strip()
+        item_id = data.get("id")
+        if not is_valid_new_id(item_id):
+            return jsonify({
+                "success": False,
+                "error": "Invalid item ID format"
+            }), 400
+        link = data.get("video_url", "").strip()
         title = data.get("title", "").strip()
         artist = data.get("artist", "").strip()
 
-        if not all([username, title]):
+        if not username or not (title or link):
             return jsonify({
                 "success": False,
-                "error": "Username and title are required"
+                "error": "Username and a song title or YouTube link are required"
             }), 400
 
         # Validate field lengths (existing)
@@ -181,84 +135,59 @@ def add_item(session_id):
                 "error": "Title must be 200 characters or less"
             }), 400
 
-        # New logic: Process video_url and title with API integration
-        final_video_url = video_url
-
-        if final_video_url:
-            # If URL is provided, validate and fetch title
-            if validate_youtube_url(final_video_url):
-                video_id = extract_video_id(final_video_url)
-                if video_id:
-                    video_details = get_video_details(video_id)
-                    if video_details:
-                        final_title = video_details["title"]  # Override title
-                    else:
-                        # Fallback to search if details fetch fails
-                        search_result = search_youtube_video(title, artist)
-                        if search_result:
-                            final_video_url, final_title = search_result
-                        else:
-                            return jsonify({
-                                "success": False,
-                                "error": "No valid video found for the given URL, title, and artist"
-                            }), 404
-                else:
-                    # Invalid video ID, fallback to search
-                    search_result = search_youtube_video(title, artist)
-                    if search_result:
-                        final_video_url, final_title = search_result
-                    else:
-                        return jsonify({
-                            "success": False,
-                            "error": "No valid video found for the given URL, title, and artist"
-                        }), 404
-            else:
-                # Invalid URL, fallback to search
-                search_result = search_youtube_video(title, artist)
-                if search_result:
-                    final_video_url, final_title = search_result
-                else:
-                    return jsonify({
-                        "success": False,
-                        "error": "No valid video found for the given URL, title, and artist"
-                    }), 404
-        else:
-            # No URL provided, perform search
-            search_result = search_youtube_video(title, artist)
-            if search_result:
-                final_video_url, final_title = search_result
-            else:
-                return jsonify({
-                    "success": False,
-                    "error": "No valid video found for the given title and artist"
-                }), 404
-
-        # Final validation: Ensure we have a valid URL after processing
-        if not validate_youtube_url(final_video_url):
+        if len(artist) > 200:
             return jsonify({
                 "success": False,
-                "error": "Unable to obtain a valid YouTube URL"
+                "error": "Artist must be 200 characters or less"
             }), 400
 
         mongo = get_mongo()
 
         # Check if session exists
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
         if not session:
             return jsonify({
                 "success": False,
                 "error": "Session not found"
             }), 404
 
-        # Create item with final values
-        new_item = create_karaoke_item(username, final_video_url, final_title)
+        # An earlier try of this same request got through, but its answer got lost
+        if earlier := find_item(session, item_id):
+            return item_added(earlier)
+
+        if link:
+            # A link names the exact video, so it never costs a search
+            video_id = extract_video_id(link)
+            if not video_id:
+                return jsonify({
+                    "success": False,
+                    "error": "That doesn't look like a link to a YouTube video"
+                }), 400
+            video = get_video(video_id)
+            if not video:
+                return jsonify({
+                    "success": False,
+                    "error": "That YouTube video doesn't exist or is private"
+                }), 404
+        else:
+            video = search_video(title, artist)
+            if not video:
+                return jsonify({
+                    "success": False,
+                    "error": "No video found for that title and artist"
+                }), 404
+
+        new_item = create_karaoke_item(username, video["video_url"], video["title"], item_id=item_id)
 
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id)},
+            {**live_session(session_id), "items.id": {"$ne": new_item["id"]}},
             {"$push": {"items": new_item}}
         )
 
         if result.modified_count == 0:
+            # Two tries of the same request at the same moment: the other one was first
+            if earlier := find_item(mongo.db.karaoke.find_one(live_session(session_id)), new_item["id"]):
+                return item_added(earlier)
             return jsonify({
                 "success": False,
                 "error": "Failed to add item to session"
@@ -273,11 +202,15 @@ def add_item(session_id):
             }), 500
 
         # Return with overridden values
+        return item_added(new_item)
+    except TooManySearches as e:
+        return too_many_requests(e.wait, "Too many song searches from this network. "
+                                         "Pasting a YouTube link still works.")
+    except YouTubeUnavailable as e:
         return jsonify({
-            "success": True,
-            "data": new_item,
-            "message": "Item added successfully"
-        }), 201
+            "success": False,
+            "error": str(e)
+        }), 503
     except PyMongoError as e:
         return jsonify({
             "success": False,
@@ -301,7 +234,7 @@ def get_item(session_id, item_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -339,6 +272,7 @@ def get_item(session_id, item_id):
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/items/<item_id>", methods=["PUT"])
+@admin_required
 def update_item(session_id, item_id):
     """Update a karaoke item"""
     try:
@@ -357,7 +291,7 @@ def update_item(session_id, item_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -391,18 +325,19 @@ def update_item(session_id, item_id):
             update_fields["items.$.username"] = username
 
         if "video_url" in data:
-            video_url = data["video_url"].strip()
-            if not video_url:
+            link = data["video_url"].strip()
+            if not link:
                 return jsonify({
                     "success": False,
                     "error": "Video URL cannot be empty"
                 }), 400
-            if not validate_youtube_url(video_url):
+            video_id = extract_video_id(link)
+            if not video_id:
                 return jsonify({
                     "success": False,
                     "error": "Please provide a valid YouTube URL"
                 }), 400
-            update_fields["items.$.video_url"] = video_url
+            update_fields["items.$.video_url"] = video_url(video_id)
 
         if "title" in data:
             title = data["title"].strip()
@@ -428,11 +363,12 @@ def update_item(session_id, item_id):
             }), 400
 
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id), "items.id": item_id},
+            {**live_session(session_id), "items.id": item_id},
             {"$set": update_fields}
         )
 
-        if result.modified_count == 0:
+        # Not modified_count: repeating an update that already worked is fine
+        if result.matched_count == 0:
             return jsonify({
                 "success": False,
                 "error": "Failed to update item"
@@ -447,7 +383,7 @@ def update_item(session_id, item_id):
             }), 500
 
         # Get updated item
-        updated_session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        updated_session = mongo.db.karaoke.find_one(live_session(session_id))
         updated_item = None
         for item in updated_session.get("items", []):
             if item["id"] == item_id:
@@ -472,6 +408,7 @@ def update_item(session_id, item_id):
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/items/<item_id>", methods=["DELETE"])
+@admin_required
 def delete_item(session_id, item_id):
     """Delete a karaoke item from a session"""
     try:
@@ -483,7 +420,7 @@ def delete_item(session_id, item_id):
 
         mongo = get_mongo()
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id)},
+            live_session(session_id),
             {"$pull": {"items": {"id": item_id}}}
         )
 
@@ -524,6 +461,7 @@ def delete_item(session_id, item_id):
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/items/<item_id>/toggle", methods=["PATCH"])
+@admin_required
 def toggle_item_completion(session_id, item_id):
     """Toggle completion status of a karaoke item"""
     try:
@@ -534,7 +472,7 @@ def toggle_item_completion(session_id, item_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -558,7 +496,7 @@ def toggle_item_completion(session_id, item_id):
         # Toggle the status
         new_status = not current_status
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id), "items.id": item_id},
+            {**live_session(session_id), "items.id": item_id},
             {"$set": {"items.$.is_completed": new_status}}
         )
 
@@ -597,6 +535,11 @@ def toggle_item_completion(session_id, item_id):
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/reorder", methods=["POST"])
+@admin_required
+def reorder_session_route(session_id):
+    return reorder_session_items(session_id)
+
+
 def reorder_session_items(session_id):
     """Reorder items in a karaoke session based on fairness rules"""
     try:
@@ -607,7 +550,7 @@ def reorder_session_items(session_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -618,17 +561,12 @@ def reorder_session_items(session_id):
         items = session.get("items", [])
         reordered_items = reorder_items(items)
 
-        # Update the session with reordered items
-        result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id)},
+        # Only write if the queue is still the one we read. Otherwise a song added in the meantime
+        # would be lost, and whoever added it reorders the full queue anyway.
+        mongo.db.karaoke.update_one(
+            {**live_session(session_id), "items": items},
             {"$set": {"items": reordered_items}}
         )
-
-        if result.modified_count == 0 and items != reordered_items:
-            return jsonify({
-                "success": False,
-                "error": "Failed to update session with reordered items"
-            }), 500
 
         return jsonify({
             "success": True,

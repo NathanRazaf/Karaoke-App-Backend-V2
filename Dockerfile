@@ -1,7 +1,8 @@
-FROM python:3.13.2-alpine3.21@sha256:323a717dc4a010fee21e3f1aac738ee10bb485de4e7593ce242b36ee48d6b352
+FROM python:3.14-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
-EXPOSE 5000
-CMD ["python", "app.py"]
+# One worker, because the rate limits live in memory. Threads keep a slow YouTube reply from
+# holding up everyone else. The long timeout is for startup on a tenth of a CPU.
+CMD ["sh", "-c", "python init_db.py && exec gunicorn --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:${PORT:-10000} app:app"]

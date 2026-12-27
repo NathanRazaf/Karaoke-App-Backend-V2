@@ -71,6 +71,25 @@ class KaraokeItemsTestCase(BaseKaraokeTestCase):
         })
         self.assert_response_error(response, 404)
 
+    def test_repeated_search_uses_the_cache(self):
+        """The same song, ignoring case and spacing, is only searched on YouTube once"""
+        session_id = self.create_karaoke_session(1)
+        urls = set()
+        for title in ("Africa", " africa ", "AFRICA"):
+            response = self.app.post(f"/api/sessions/{session_id}/items", json={
+                "username": "test_user", "title": title, "artist": "Toto"})
+            urls.add(self.assert_response_success(response, 201)['data']['video_url'])
+        self.assertEqual(self.youtube.call_count, 1)
+        self.assertEqual(len(urls), 1)
+
+    def test_failed_search_is_not_cached(self):
+        """A song that wasn't found is searched again next time"""
+        session_id = self.create_karaoke_session(1)
+        for _ in range(2):
+            self.assert_response_error(self.app.post(f"/api/sessions/{session_id}/items", json={
+                "username": "test_user", "title": "dfjsfhsfdfufiaid"}), 404)
+        self.assertEqual(self.youtube.call_count, 2)
+
     def test_get_session_items(self):
         """Test getting all items from a session"""
         session_id = self.create_karaoke_session(1)
@@ -100,7 +119,7 @@ class KaraokeItemsTestCase(BaseKaraokeTestCase):
         response = self.app.put(f"/api/sessions/{session_id}/items/{item_id}", json={
             "username": "updated_user",
             "title": "Updated Song Title"
-        })
+        }, headers=self.admin_headers(session_id))
         data = self.assert_response_success(response)
         self.assertEqual(data['data']['username'], "updated_user")
         self.assertEqual(data['data']['title'], "Updated Song Title")
@@ -110,7 +129,7 @@ class KaraokeItemsTestCase(BaseKaraokeTestCase):
         session_id = self.create_karaoke_session(1)
         item_id = self.create_karaoke_item(session_id)
 
-        response = self.app.delete(f"/api/sessions/{session_id}/items/{item_id}")
+        response = self.app.delete(f"/api/sessions/{session_id}/items/{item_id}", headers=self.admin_headers(session_id))
         self.assert_response_success(response)
 
         # Confirm item is deleted
@@ -123,12 +142,12 @@ class KaraokeItemsTestCase(BaseKaraokeTestCase):
         item_id = self.create_karaoke_item(session_id)
 
         # Toggle to completed
-        response = self.app.patch(f"/api/sessions/{session_id}/items/{item_id}/toggle")
+        response = self.app.patch(f"/api/sessions/{session_id}/items/{item_id}/toggle", headers=self.admin_headers(session_id))
         data = self.assert_response_success(response)
         self.assertTrue(data['data']['is_completed'])
 
         # Toggle back to pending
-        response = self.app.patch(f"/api/sessions/{session_id}/items/{item_id}/toggle")
+        response = self.app.patch(f"/api/sessions/{session_id}/items/{item_id}/toggle", headers=self.admin_headers(session_id))
         data = self.assert_response_success(response)
         self.assertFalse(data['data']['is_completed'])
 

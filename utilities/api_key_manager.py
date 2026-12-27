@@ -11,8 +11,8 @@ class APIKeyManager:
 
     def get_key(self):
         """Return one of the API keys in a round-robin fashion."""
-        # Filter out None values
-        keys = [key for key in [self.api_key_1, self.api_key_2, self.api_key_3] if key is not None]
+        # Filter out missing and empty values
+        keys = [key for key in [self.api_key_1, self.api_key_2, self.api_key_3] if key]
 
         if not keys:
             raise ValueError(

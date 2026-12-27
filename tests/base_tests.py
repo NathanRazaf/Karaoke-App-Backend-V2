@@ -3,12 +3,42 @@ import os
 # Add the parent directory to Python path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import hashlib
 import unittest
+from unittest.mock import Mock, patch
 from flask import Flask
 from utilities.db import mongo, init_db
+from utilities import security
 from routes.karaoke_routes import karaoke_bp
 from routes.karaoke_item_routes import karaoke_item_bp
 from pymongo.errors import ConnectionFailure
+
+
+RICK_ROLL = "Rick Astley - Never Gonna Give You Up (Karaoke Version)"
+
+
+def fake_youtube_without_searches(url, params=None, timeout=None):
+    """The search quota is used up, everything else works"""
+    if url.endswith("/search"):
+        return Mock(status_code=403, json=lambda: {"error": {"errors": [{"reason": "quotaExceeded"}]}})
+    return fake_youtube(url, params, timeout)
+
+
+def fake_youtube(url, params=None, timeout=None):
+    """Stands in for the YouTube API, so tests need no key and use no quota"""
+    if url.endswith("/videos"):
+        items = [] if params["id"] == "wrong_url__" else [{
+            "snippet": {"title": RICK_ROLL},
+            "status": {"privacyStatus": "unlisted" if params["id"] == "unlisted_id" else "public"}
+        }]
+    elif "dfjsfhsfdfu" in params["q"]:
+        items = []
+    elif "Never Gonna Give You Up" in params["q"]:
+        items = [{"id": {"videoId": "8leAAwMIigI"}, "snippet": {"title": RICK_ROLL}}]
+    else:
+        video_id = hashlib.sha256(params["q"].casefold().encode()).hexdigest()[:11]  # one per song
+        items = [{"id": {"videoId": video_id}, "snippet": {"title": params["q"]}}]
+    return Mock(status_code=200, json=lambda: {"items": items})
 
 
 class BaseKaraokeTestCase(unittest.TestCase):
@@ -31,6 +61,15 @@ class BaseKaraokeTestCase(unittest.TestCase):
         init_db(cls.test_app)
 
     def setUp(self):
+        security._windows.clear()  # every test starts with fresh rate limits
+
+        patcher = patch("utilities.youtube.requests.get", side_effect=fake_youtube)
+        self.youtube = patcher.start()
+        self.addCleanup(patcher.stop)
+        key_patcher = patch("utilities.youtube.api_key_manager.get_key", return_value="test-key")
+        key_patcher.start()
+        self.addCleanup(key_patcher.stop)
+
         # Create the test client
         self.app = self.test_app.test_client()
 
@@ -44,6 +83,8 @@ class BaseKaraokeTestCase(unittest.TestCase):
                 mongo.cx.admin.command('ping')
                 # Clear all collections in the test database
                 mongo.db.karaoke.delete_many({})
+                mongo.db.youtube_cache.delete_many({})
+                mongo.db.songs.delete_many({})
         except ConnectionFailure:
             self.fail("MongoDB connection failed. Make sure MongoDB is running.")
 
@@ -91,6 +132,11 @@ class BaseKaraokeTestCase(unittest.TestCase):
         # Verify access code is 6 characters
         self.assertEqual(len(data['data']['access_code']), 6)
         return data['data']['id']
+
+    def admin_headers(self, session_id, password="test_password"):
+        """Log in as admin and return the headers for admin requests"""
+        response = self.app.post(f"/api/sessions/{session_id}/login", json={"password": password})
+        return {"Authorization": f"Bearer {self.assert_response_success(response)['data']['token']}"}
 
     def create_karaoke_item(self, session_id, username="test_user", video_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ", title="Never Gonna Give You Up", artist="Rick Astley"):
         """Helper method to create a karaoke item"""

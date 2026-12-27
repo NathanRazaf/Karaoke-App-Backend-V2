@@ -1,17 +1,29 @@
+import logging
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()  # must run before the routes import: they read API keys at import time
+
+if not os.getenv("API_KEY_1"):
+    logging.error("API_KEY_1 is not set. The app will run, but YouTube searches and new links will fail.")
+
 from flask import Flask
 from flask_cors import CORS
 from pymongo.errors import ConnectionFailure
-from dotenv import load_dotenv
 
+from init_db import mongo_uri
 from utilities.db import init_db
 from routes.karaoke_item_routes import karaoke_item_bp
 from routes.karaoke_routes import karaoke_bp
 
-load_dotenv()
 app = Flask(__name__)
 
-CORS(app)
+# The sites whose pages may call this API, separated by commas
+allowed_origins = os.getenv("ALLOWED_ORIGINS") or "http://localhost:5173,http://127.0.0.1:5173"
+CORS(app, origins=[origin.strip().rstrip("/") for origin in allowed_origins.split(",") if origin.strip()])
 
+app.config["MONGO_URI"] = mongo_uri()
 mongo = init_db(app)
 
 # Register the karaoke routes
@@ -23,25 +35,12 @@ def home():
     """Home route to check if the app is running."""
     return "Karaoke App is running!"
 
-# Database initialization commands
-@app.cli.command("init_db")
-def init_db_command():
-    """Initialize the database."""
-    try:
-        # Test the connection
-        mongo.cx.admin.command('ping')
-        print("Connected to MongoDB successfully!")
-
-        # Create karaoke collection with indexes
-        mongo.db.karaoke.create_index("created_at")
-        mongo.db.karaoke.create_index("title")
-        mongo.db.karaoke.create_index("access_code", unique=True)
-
-        # Create TTL index for automatic expiration after 24 hours
-        mongo.db.karaoke.create_index("expires_at", expireAfterSeconds=0)
-    except ConnectionFailure:
-        print("Failed to connect to MongoDB. Make sure MongoDB is running.")
-
+@app.route("/health")
+def health():
+    """For Render's health check, and for pages to wake a sleeping server early. Leaves the
+    database out on purpose: Render restarts the app when this fails, and a restart can't fix
+    a database outage."""
+    return {"status": "ok"}
 
 @app.cli.command("test_connection")
 def test_connection():
@@ -57,4 +56,4 @@ def test_connection():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=os.getenv("FLASK_DEBUG") == "1")
