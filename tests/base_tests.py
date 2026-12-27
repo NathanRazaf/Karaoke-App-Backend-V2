@@ -17,6 +17,13 @@ from pymongo.errors import ConnectionFailure
 RICK_ROLL = "Rick Astley - Never Gonna Give You Up (Karaoke Version)"
 
 
+def fake_youtube_without_searches(url, params=None, timeout=None):
+    """The search quota is used up, everything else works"""
+    if url.endswith("/search"):
+        return Mock(status_code=403, json=lambda: {"error": {"errors": [{"reason": "quotaExceeded"}]}})
+    return fake_youtube(url, params, timeout)
+
+
 def fake_youtube(url, params=None, timeout=None):
     """Stands in for the YouTube API, so tests need no key and use no quota"""
     if url.endswith("/videos"):

@@ -24,6 +24,21 @@ class YouTubeUnavailable(Exception):
     """YouTube couldn't answer. The message is safe to show to users."""
 
 
+class QuotaExhausted(YouTubeUnavailable):
+    """No API calls of this kind are left, usually until midnight Pacific Time"""
+
+
+def _is_quota_error(response):
+    if response.status_code == 429:
+        return True
+    try:
+        errors = response.json()["error"]["errors"]
+        return response.status_code == 403 and any(
+            e.get("reason") in ("quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded") for e in errors)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def extract_video_id(url):
     """Return the video ID of a YouTube link, or None if it isn't one"""
     url = url.strip()
@@ -58,6 +73,9 @@ def _call(endpoint, **params):
             params={**params, "key": api_key_manager.get_key()},
             timeout=5
         )
+        if _is_quota_error(response):
+            logger.warning("YouTube %s quota exhausted", endpoint)
+            raise QuotaExhausted("YouTube's daily limit has been reached. Please try again tomorrow.")
         response.raise_for_status()
         return response.json().get("items", [])
     except (requests.RequestException, ValueError) as e:
@@ -121,7 +139,15 @@ def search_video(title, artist=""):
     if cached:
         return {"title": cached["title"], "video_url": cached["video_url"]}
 
-    items = _call("search", part="snippet", q=query, type="video", maxResults=1)
+    try:
+        items = _call("search", part="snippet", q=query, type="video", maxResults=1)
+    except QuotaExhausted:
+        # Searches have their own small daily quota, so links still work
+        raise QuotaExhausted("Song search has reached its daily limit. "
+                             "You can still add any song by pasting its YouTube link instead.") from None
+    except YouTubeUnavailable:
+        raise YouTubeUnavailable("Song search isn't working right now. "
+                                 "Try again, or paste the song's YouTube link instead.") from None
     if not items:
         return None
     video = {

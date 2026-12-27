@@ -1,6 +1,6 @@
 import requests
 
-from base_tests import RICK_ROLL, BaseKaraokeTestCase, mongo
+from base_tests import RICK_ROLL, BaseKaraokeTestCase, fake_youtube_without_searches, mongo
 from utilities.youtube import extract_video_id
 
 ID = "dQw4w9WgXcQ"
@@ -122,6 +122,31 @@ class YouTubeTestCase(BaseKaraokeTestCase):
         song = self.suggest("never gonna")[0]
         self.assertEqual(self.assert_response_success(self.add(**song), 201)["data"]["title"], RICK_ROLL)
         self.youtube.assert_not_called()
+
+    def test_everything_but_new_searches_works_without_search_quota(self):
+        self.assert_response_success(self.add(title="Africa", artist="Toto"), 201)
+        self.youtube.side_effect = fake_youtube_without_searches
+
+        with self.assertLogs("utilities.youtube", "WARNING"):
+            error = self.assert_response_error(self.add(title="Dancing Queen"), 503)["error"]
+        self.assertIn("daily limit", error)
+        self.assertIn("pasting its YouTube link", error)
+
+        self.assert_response_success(self.add(title="africa", artist="TOTO"), 201)  # cached
+        suggestion = self.suggest("afri")[0]
+        self.assert_response_success(self.add(**suggestion), 201)
+        self.assert_response_success(self.add(video_url=f"https://youtu.be/{ID}"), 201)  # new video
+
+    def test_other_403_errors_are_not_called_a_quota_problem(self):
+        response = requests.Response()
+        response.status_code = 403
+        response._content = b'{"error": {"errors": [{"reason": "accessNotConfigured"}]}}'
+        self.youtube.side_effect = None
+        self.youtube.return_value = response
+        with self.assertLogs("utilities.youtube", "WARNING"):
+            error = self.assert_response_error(self.add(title="Dancing Queen"), 503)["error"]
+        self.assertNotIn("daily limit", error)
+        self.assertIn("link", error)
 
 
 if __name__ == "__main__":
