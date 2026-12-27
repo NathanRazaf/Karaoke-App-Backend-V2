@@ -1,7 +1,7 @@
 """
 Checks on a live server whether faking the address header gets around the rate limits.
 
-    python scripts/check_address_limits.py https://YOUR-APP.up.railway.app
+    python scripts/check_address_limits.py https://YOUR-APP.onrender.com
 
 It only reads: it looks up session code 000000, which the server never hands out, until the
 wrong-code limit blocks this network. Then it tries to escape the block with faked headers.
@@ -10,15 +10,32 @@ run it during a party.
 """
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 
-HEADERS = ["X-Real-IP", "X-Forwarded-For", "Forwarded", "True-Client-IP", "CF-Connecting-IP",
-           "X-Client-IP", "X_Real_IP"]
+HEADERS = ["True-Client-IP", "True_Client_IP", "X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Client-IP",
+           "CF-Connecting-IP"]
+
+
+def wake_up(health_url):
+    """A free Render server sleeps when idle and needs about a minute to start"""
+    for attempt in range(40):
+        try:
+            with urllib.request.urlopen(health_url, timeout=60) as response:
+                if json.loads(response.read()) == {"status": "ok"}:
+                    return
+        except (OSError, ValueError):
+            pass
+        if attempt == 0:
+            print("   No answer yet. If it is asleep, waking it can take a minute...")
+        time.sleep(3)
+    sys.exit(f"The server doesn't answer at {health_url}. Is this the backend's address?")
 
 
 def look_up(url, headers=None):
-    """Return 404 (wrong code, not blocked) or 429 (blocked); stop on anything else"""
+    """Return 404 (wrong code, not blocked), 429 (blocked) or 403 (Render's edge refused the
+    faked header before it reached the app); stop on anything else"""
     request = urllib.request.Request(url, headers={"User-Agent": "limit-check", **(headers or {})})
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
@@ -27,6 +44,8 @@ def look_up(url, headers=None):
         status, body = error.code, error.read()
     except OSError as error:
         sys.exit(f"Can't reach the server: {error}")
+    if headers and status == 403:
+        return status
     try:
         message = json.loads(body).get("error", "")
     except (ValueError, AttributeError):
@@ -39,7 +58,11 @@ def look_up(url, headers=None):
 def main():
     if len(sys.argv) != 2 or not sys.argv[1].startswith(("http://", "https://")):
         sys.exit(__doc__)
-    url = sys.argv[1].rstrip("/").removesuffix("/api") + "/api/sessions/by-code/000000"
+    base = sys.argv[1].rstrip("/").removesuffix("/api")
+    url = base + "/api/sessions/by-code/000000"
+
+    print("0. Checking that the server is awake...")
+    wake_up(base + "/health")
 
     print("1. Entering wrong codes until this network is blocked...")
     tries = next((n for n in range(1, 101) if look_up(url) == 429), None)
@@ -55,9 +78,9 @@ def main():
         fake = f"203.0.113.{number}"  # reserved for documentation, never a real visitor
         headers = {name: f"for={fake}" if name == "Forwarded" else fake for name in names}
         label = names[0] if len(names) == 1 else "all together"
-        passed = look_up(url, headers) != 429
-        print(f"   {label:<17} {'GOT THROUGH' if passed else 'still blocked'}")
-        if passed:
+        status = look_up(url, headers)
+        print(f"   {label:<17} " + {404: "GOT THROUGH", 429: "still blocked", 403: "refused by Render"}[status])
+        if status == 404:
             bypasses.append(label)
 
     if bypasses:

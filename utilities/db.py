@@ -1,14 +1,9 @@
 from flask_pymongo import PyMongo
-import os
 
 mongo = PyMongo()
 
 def init_db(app):
-    """Initialize the database with the Flask app"""
-
-    # setdefault: the tests set their own URI and wipe that database, so never override it
-    app.config.setdefault('MONGO_URI', os.getenv('MONGO_URI'))
-
+    """Connect to the database in app.config["MONGO_URI"]"""
     # Initialize PyMongo with the app
     mongo.init_app(app, tz_aware=True)
 

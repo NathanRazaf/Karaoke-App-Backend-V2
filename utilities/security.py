@@ -59,11 +59,13 @@ def admin_required(view):
 
 
 def client_ip():
-    # Behind Railway's proxy remote_addr is the proxy itself. Elsewhere clients could
-    # fake this header, so it is only trusted there.
+    # On Render remote_addr is Render's own proxy. Render's docs don't say which header holds the
+    # visitor's address, but tests by others show that its edge always overwrites True-Client-IP,
+    # while X-Forwarded-For can be faked. scripts/check_address_limits.py checks this live.
+    # Elsewhere visitors could fake this header, so it is only trusted there.
     address = request.remote_addr
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME"):
-        address = request.headers.get("X-Real-IP", address)
+    if os.getenv("RENDER"):
+        address = request.headers.get("True-Client-IP", address)
     try:
         if ipaddress.ip_address(address).version == 6:
             # One IPv6 connection can pick from billions of addresses, but they share a /64

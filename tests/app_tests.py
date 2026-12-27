@@ -4,6 +4,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from pymongo import MongoClient
+
 import base_tests  # noqa: F401  (makes the app importable)
 
 BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -22,6 +24,24 @@ class AppTestCase(unittest.TestCase):
         """Import app.py in a fresh process. Empty values count as missing."""
         return subprocess.run([sys.executable, "-c", "import app"], cwd=BACKEND, capture_output=True,
                               text=True, env={**os.environ, **SETTINGS, **settings})
+
+    def test_init_db_creates_the_indexes(self):
+        def init(**settings):
+            return subprocess.run([sys.executable, "init_db.py"], cwd=BACKEND, capture_output=True, text=True,
+                                  env={**os.environ, **SETTINGS, **settings})
+
+        for _ in range(2):  # safe to repeat
+            self.assertEqual(init().returncode, 0)
+        with MongoClient(TEST_URI) as client:
+            indexes = client.get_default_database().karaoke.index_information()
+        self.assertTrue(indexes["access_code_1"]["unique"])
+        self.assertEqual(indexes["expires_at_1"]["expireAfterSeconds"], 0)
+
+        self.assertIn("ERROR: MONGO_URI is not set", init(MONGO_URI="").stderr)
+        result = init(MONGO_URI="mongodb://user:hunter22@127.0.0.1:1/karaoke_app?serverSelectionTimeoutMS=300")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ERROR: Can't set up MongoDB", result.stderr)
+        self.assertNotIn("hunter22", result.stderr)
 
     def client(self):
         with patch.dict(os.environ, SETTINGS):

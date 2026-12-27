@@ -2,9 +2,21 @@
 from datetime import datetime, timedelta, timezone
 import secrets
 from bson import ObjectId
-from werkzeug.security import generate_password_hash
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
 
 MAX_PASSWORD_LENGTH = 50
+
+# OWASP's minimum for Argon2id. It takes far less CPU than scrypt or PBKDF2 of the same strength,
+# which matters on a tenth of a CPU. Don't lower these.
+password_hasher = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
+
+
+def is_admin_password(session, password):
+    try:
+        return password_hasher.verify(session["admin_password_hash"], password)
+    except (VerificationError, InvalidHashError):
+        return False
 
 KARAOKE_SCHEMA = {
     "$jsonSchema": {
@@ -129,7 +141,7 @@ def create_karaoke_session(title, admin_password, mongo_db, access_code=None, it
 
     return {
         "title": title,
-        "admin_password_hash": generate_password_hash(admin_password),
+        "admin_password_hash": password_hasher.hash(admin_password),
         "created_at": now,
         "expires_at": expires_at,
         "access_code": access_code,

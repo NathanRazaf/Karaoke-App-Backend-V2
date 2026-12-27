@@ -1,4 +1,6 @@
+import os
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from bson import ObjectId
 
@@ -115,6 +117,7 @@ class SecurityTestCase(BaseKaraokeTestCase):
         token = self.admin_headers(self.session_id)["Authorization"].removeprefix("Bearer ")
         stored = str(mongo.db.karaoke.find_one({"_id": ObjectId(self.session_id)}))
         self.assertNotIn(PASSWORD, stored)
+        self.assertIn("$argon2id$v=19$m=19456,t=2,p=1$", stored)  # OWASP's minimum
         self.assertNotIn(token, stored)
 
     def test_wrong_password_is_rejected(self):
@@ -140,11 +143,22 @@ class SecurityTestCase(BaseKaraokeTestCase):
                                      environ_base={"REMOTE_ADDR": f"10.0.0.{i}"})
             self.assertEqual(response.status_code, 400 if i < 50 else 429)
 
-    def test_forged_ip_header_is_ignored_outside_railway(self):
+    def test_forged_ip_header_is_ignored_outside_render(self):
         for i in range(6):
             response = self.app.post(f"/api/sessions/{self.session_id}/login", json={"password": "wrong"},
-                                     headers={"X-Real-IP": f"10.0.0.{i}", "X-Forwarded-For": f"10.0.0.{i}"})
+                                     headers={"True-Client-IP": f"10.0.0.{i}", "X-Forwarded-For": f"10.0.0.{i}"})
         self.assert_response_error(response, 429)
+
+    def test_on_render_only_true_client_ip_counts(self):
+        def log_in(address, i):
+            return self.app.post(f"/api/sessions/{self.session_id}/login", json={"password": "wrong"}, headers={
+                "True-Client-IP": address, "X-Forwarded-For": f"10.0.0.{i}", "X-Real-IP": f"10.0.0.{i}"})
+
+        with patch.dict(os.environ, {"RENDER": "true"}):
+            for i in range(5):
+                self.assert_response_error(log_in("203.0.113.1", i), 401)
+            self.assert_response_error(log_in("203.0.113.1", 9), 429)
+            self.assert_response_error(log_in("203.0.113.2", 9), 401)
 
     def test_session_creation_is_limited_per_ip(self):
         for i in range(2, 11):  # setUp already created one

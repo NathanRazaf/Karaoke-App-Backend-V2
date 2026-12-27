@@ -2,8 +2,7 @@ from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify
 from bson import ObjectId
 from pymongo.errors import PyMongoError, DuplicateKeyError
-from werkzeug.security import check_password_hash
-from utilities.models import create_karaoke_session, is_guessable, live_session, public_session, MAX_PASSWORD_LENGTH
+from utilities.models import create_karaoke_session, is_admin_password, is_guessable, live_session, public_session, MAX_PASSWORD_LENGTH
 from utilities.db import get_mongo
 from utilities.security import admin_required, hit, issue_admin_token, rate_limit, session_key, too_many_requests
 
@@ -237,7 +236,7 @@ def admin_login(session_id):
 
         password = password.strip()
         if len(password) > MAX_PASSWORD_LENGTH or \
-                not check_password_hash(session["admin_password_hash"], password):
+                not is_admin_password(session, password):
             return jsonify({
                 "success": False,
                 "error": "Incorrect admin password"
