@@ -83,22 +83,28 @@ def too_many_requests(wait, reason="Too many attempts."):
     }), 429, {"Retry-After": str(wait)}
 
 
+def hit(name, limit, seconds, key=client_ip, count=True):
+    """Count a request. Returns 0 if it is within the limit, otherwise the seconds to wait.
+    With count=False it only checks."""
+    bucket, now = (name, key()), time.monotonic()
+    with _lock:
+        if len(_windows) > 10_000:
+            for old in [b for b, (reset, _) in _windows.items() if reset <= now]:
+                del _windows[old]
+        reset, used = _windows.get(bucket, (now, 0))
+        if reset <= now:
+            reset, used = now + seconds, 0
+        if count:
+            _windows[bucket] = (reset, used + 1)
+    return math.ceil(reset - now) if used >= limit else 0
+
+
 def rate_limit(name, limit, seconds, key=client_ip):
     """Allow `limit` requests per `seconds` for each key; answer 429 beyond that."""
     def decorator(view):
         @wraps(view)
         def wrapper(*args, **kwargs):
-            bucket, now = (name, key()), time.monotonic()
-            with _lock:
-                if len(_windows) > 10_000:
-                    for old in [b for b, (reset, _) in _windows.items() if reset <= now]:
-                        del _windows[old]
-                reset, count = _windows.get(bucket, (now, 0))
-                if reset <= now:
-                    reset, count = now + seconds, 0
-                _windows[bucket] = (reset, count + 1)
-            if count >= limit:
-                return too_many_requests(math.ceil(reset - now))
-            return view(*args, **kwargs)
+            wait = hit(name, limit, seconds, key)
+            return too_many_requests(wait) if wait else view(*args, **kwargs)
         return wrapper
     return decorator

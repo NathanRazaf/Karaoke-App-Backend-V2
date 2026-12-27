@@ -5,9 +5,9 @@ from pymongo.errors import PyMongoError
 from utilities.models import create_karaoke_item, live_session
 from utilities.db import get_mongo
 from utilities.orderer import reorder_items
-from utilities.security import admin_required, rate_limit
-from utilities.youtube import YouTubeUnavailable, extract_video_id, get_video, search_video, \
-    suggest_songs, video_url
+from utilities.security import admin_required, rate_limit, too_many_requests
+from utilities.youtube import TooManySearches, YouTubeUnavailable, extract_video_id, get_video, \
+    search_video, suggest_songs, video_url
 
 # Create blueprint for karaoke item routes
 karaoke_item_bp = Blueprint('karaoke_items', __name__)
@@ -74,8 +74,7 @@ def get_items(session_id):
         }), 500
 
 @karaoke_item_bp.route("/sessions/<session_id>/items", methods=["POST"])
-@rate_limit("add-song-minute", 15, 60)
-@rate_limit("add-song-hour", 60, 3600)  # guests at one party often share an IP
+@rate_limit("add-song", 120, 60)  # loose: real YouTube searches have their own limit in search_video
 def add_item(session_id):
     """Add a new karaoke item to a session"""
     try:
@@ -183,6 +182,9 @@ def add_item(session_id):
             "data": new_item,
             "message": "Item added successfully"
         }), 201
+    except TooManySearches as e:
+        return too_many_requests(e.wait, "Too many song searches from this network. "
+                                         "Pasting a YouTube link still works.")
     except YouTubeUnavailable as e:
         return jsonify({
             "success": False,
@@ -537,17 +539,12 @@ def reorder_session_items(session_id):
         items = session.get("items", [])
         reordered_items = reorder_items(items)
 
-        # Update the session with reordered items
-        result = mongo.db.karaoke.update_one(
-            live_session(session_id),
+        # Only write if the queue is still the one we read. Otherwise a song added in the meantime
+        # would be lost, and whoever added it reorders the full queue anyway.
+        mongo.db.karaoke.update_one(
+            {**live_session(session_id), "items": items},
             {"$set": {"items": reordered_items}}
         )
-
-        if result.modified_count == 0 and items != reordered_items:
-            return jsonify({
-                "success": False,
-                "error": "Failed to update session with reordered items"
-            }), 500
 
         return jsonify({
             "success": True,

@@ -154,14 +154,11 @@ class SecurityTestCase(BaseKaraokeTestCase):
         other = self.app.post("/api/sessions", json=body, environ_base={"REMOTE_ADDR": "10.0.0.1"})
         self.assert_response_success(other, 201)
 
-    def test_song_submissions_are_limited(self):
-        for _ in range(14):  # setUp already added one
-            self.create_karaoke_item(self.session_id)
-        self.youtube.reset_mock()
-        response = self.app.post(f"/api/sessions/{self.session_id}/items", json={
-            "username": "test_user", "title": "One too many"})
-        self.assert_response_error(response, 429)
-        self.youtube.assert_not_called()
+    def test_song_submissions_have_a_loose_limit(self):
+        path = f"/api/sessions/{self.session_id}/items"
+        for _ in range(119):  # setUp already added one
+            self.assert_response_error(self.app.post(path, json={"username": "x"}), 400)
+        self.assert_response_error(self.app.post(path, json={"username": "x"}), 429)
 
 
 if __name__ == "__main__":

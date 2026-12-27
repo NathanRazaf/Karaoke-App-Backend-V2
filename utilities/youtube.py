@@ -10,6 +10,7 @@ import requests
 
 from utilities.api_key_manager import APIKeyManager
 from utilities.db import get_mongo
+from utilities.security import hit
 
 SEARCH_CACHE_LIFETIME = timedelta(days=7)
 SONG_LIFETIME = timedelta(days=30)  # YouTube's terms: refresh or delete stored data after 30 days
@@ -26,6 +27,13 @@ class YouTubeUnavailable(Exception):
 
 class QuotaExhausted(YouTubeUnavailable):
     """No API calls of this kind are left, usually until midnight Pacific Time"""
+
+
+class TooManySearches(Exception):
+    """This address has used up its share of real searches for now"""
+    def __init__(self, wait):
+        super().__init__(wait)
+        self.wait = wait
 
 
 def _is_quota_error(response):
@@ -139,6 +147,10 @@ def search_video(title, artist=""):
     if cached:
         return {"title": cached["title"], "video_url": cached["video_url"]}
 
+    # Everyone at a party shares one address: this must let 30 guests search at the same moment
+    wait = hit("search-burst", 40, 120) or hit("search-hour", 60, 3600)
+    if wait:
+        raise TooManySearches(wait)
     try:
         items = _call("search", part="snippet", q=query, type="video", maxResults=1)
     except QuotaExhausted:
