@@ -75,6 +75,14 @@ _windows = {}  # (name, key) -> (reset time, request count)
 _lock = Lock()
 
 
+def too_many_requests(wait, reason="Too many attempts."):
+    delay = f"{wait} seconds" if wait <= 90 else f"{math.ceil(wait / 60)} minutes"
+    return jsonify({
+        "success": False,
+        "error": f"{reason} Please try again in {delay}."
+    }), 429, {"Retry-After": str(wait)}
+
+
 def rate_limit(name, limit, seconds, key=client_ip):
     """Allow `limit` requests per `seconds` for each key; answer 429 beyond that."""
     def decorator(view):
@@ -90,11 +98,7 @@ def rate_limit(name, limit, seconds, key=client_ip):
                     reset, count = now + seconds, 0
                 _windows[bucket] = (reset, count + 1)
             if count >= limit:
-                wait = math.ceil(reset - now)
-                return jsonify({
-                    "success": False,
-                    "error": f"Too many attempts. Please try again in {wait} seconds."
-                }), 429, {"Retry-After": str(wait)}
+                return too_many_requests(math.ceil(reset - now))
             return view(*args, **kwargs)
         return wrapper
     return decorator

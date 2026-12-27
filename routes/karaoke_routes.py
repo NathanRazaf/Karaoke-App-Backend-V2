@@ -86,6 +86,7 @@ def get_session_by_code(access_code):
 
 
 @karaoke_bp.route("/sessions", methods=["POST"])
+@rate_limit("create-session", 10, 3600)
 def create_session():
     """Create a new karaoke session"""
     try:

@@ -146,6 +146,14 @@ class SecurityTestCase(BaseKaraokeTestCase):
                                      headers={"X-Real-IP": f"10.0.0.{i}", "X-Forwarded-For": f"10.0.0.{i}"})
         self.assert_response_error(response, 429)
 
+    def test_session_creation_is_limited_per_ip(self):
+        for i in range(2, 11):  # setUp already created one
+            self.create_karaoke_session(i)
+        body = {"title": "One too many", "admin_password": PASSWORD}
+        self.assert_response_error(self.app.post("/api/sessions", json=body), 429)
+        other = self.app.post("/api/sessions", json=body, environ_base={"REMOTE_ADDR": "10.0.0.1"})
+        self.assert_response_success(other, 201)
+
     def test_song_submissions_are_limited(self):
         for _ in range(14):  # setUp already added one
             self.create_karaoke_item(self.session_id)
