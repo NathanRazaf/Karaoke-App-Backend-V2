@@ -1,0 +1,99 @@
+"""Admin tokens and rate limiting."""
+import hashlib
+import math
+import os
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+from threading import Lock
+
+from bson import ObjectId
+from flask import jsonify, request
+
+from utilities.db import get_mongo
+
+TOKEN_LIFETIME = timedelta(hours=12)
+MAX_TOKENS_PER_SESSION = 20  # oldest login is dropped beyond this
+
+
+def _hash_token(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def issue_admin_token(session_id):
+    """Create an admin token for a session. Only its hash is stored."""
+    token = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + TOKEN_LIFETIME
+    get_mongo().db.karaoke.update_one(
+        {"_id": ObjectId(session_id)},
+        {"$push": {"admin_tokens": {
+            "$each": [{"hash": _hash_token(token), "expires_at": expires_at}],
+            "$slice": -MAX_TOKENS_PER_SESSION,
+        }}}
+    )
+    return token, expires_at
+
+
+def admin_required(view):
+    """Reject the request unless it carries a valid admin token for this session."""
+    @wraps(view)
+    def wrapper(session_id, *args, **kwargs):
+        if not ObjectId.is_valid(session_id):
+            return jsonify({"success": False, "error": "Invalid session ID format"}), 400
+
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        authorized = token and get_mongo().db.karaoke.find_one({
+            "_id": ObjectId(session_id),
+            "admin_tokens": {"$elemMatch": {
+                "hash": _hash_token(token),
+                "expires_at": {"$gt": datetime.now(timezone.utc)},
+            }},
+        }, {"_id": 1})
+        if not authorized:
+            return jsonify({"success": False, "error": "Admin login required"}), 401
+        return view(session_id, *args, **kwargs)
+    return wrapper
+
+
+def client_ip():
+    # Behind Railway's proxy remote_addr is the proxy itself. Elsewhere clients could
+    # fake this header, so it is only trusted there.
+    if os.getenv("RAILWAY_ENVIRONMENT_NAME"):
+        return request.headers.get("X-Real-IP", request.remote_addr)
+    return request.remote_addr
+
+
+def session_key():
+    return request.view_args["session_id"].lower()  # ObjectIds are case-insensitive
+
+
+# ponytail: in-memory, so limits are per process and reset on restart.
+# Move to a shared store if the app ever runs more than one worker.
+_windows = {}  # (name, key) -> (reset time, request count)
+_lock = Lock()
+
+
+def rate_limit(name, limit, seconds, key=client_ip):
+    """Allow `limit` requests per `seconds` for each key; answer 429 beyond that."""
+    def decorator(view):
+        @wraps(view)
+        def wrapper(*args, **kwargs):
+            bucket, now = (name, key()), time.monotonic()
+            with _lock:
+                if len(_windows) > 10_000:
+                    for old in [b for b, (reset, _) in _windows.items() if reset <= now]:
+                        del _windows[old]
+                reset, count = _windows.get(bucket, (now, 0))
+                if reset <= now:
+                    reset, count = now + seconds, 0
+                _windows[bucket] = (reset, count + 1)
+            if count >= limit:
+                wait = math.ceil(reset - now)
+                return jsonify({
+                    "success": False,
+                    "error": f"Too many attempts. Please try again in {wait} seconds."
+                }), 429, {"Retry-After": str(wait)}
+            return view(*args, **kwargs)
+        return wrapper
+    return decorator

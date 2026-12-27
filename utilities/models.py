@@ -3,6 +3,9 @@ from datetime import datetime, timedelta
 import random
 import string
 from bson import ObjectId
+from werkzeug.security import generate_password_hash
+
+MAX_PASSWORD_LENGTH = 50
 
 KARAOKE_SCHEMA = {
     "$jsonSchema": {
@@ -15,11 +18,9 @@ KARAOKE_SCHEMA = {
                 "maxLength": 100,
                 "description": "Title of the karaoke session"
             },
-            "admin_password": {
+            "admin_password_hash": {
                 "bsonType": "string",
-                "minLength": 6,
-                "maxLength": 20,
-                "description": "Admin password for the session"
+                "description": "Salted hash of the admin password"
             },
             "created_at": {
                 "bsonType": "date",
@@ -103,6 +104,18 @@ def create_karaoke_item(username, video_url, title, is_completed=False):
     }
 
 
+def public_session(session):
+    """The only session fields that may leave the server (never the password hash or tokens)"""
+    return {
+        "_id": str(session["_id"]),
+        "title": session["title"],
+        "access_code": session["access_code"],
+        "created_at": session["created_at"].isoformat(),
+        "expires_at": session["expires_at"].isoformat(),
+        "items": session.get("items", [])
+    }
+
+
 def create_karaoke_session(title, admin_password, access_code=None, items=None, mongo_db=None):
     """Helper function to create a karaoke session"""
     now = datetime.now()
@@ -120,7 +133,7 @@ def create_karaoke_session(title, admin_password, access_code=None, items=None, 
 
     return {
         "title": title,
-        "admin_password": admin_password,
+        "admin_password_hash": generate_password_hash(admin_password),
         "created_at": now,
         "expires_at": expires_at,
         "access_code": access_code,

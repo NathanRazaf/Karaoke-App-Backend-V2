@@ -8,6 +8,7 @@ from utilities.models import create_karaoke_item
 import re
 from utilities.db import get_mongo
 from utilities.orderer import reorder_items
+from utilities.security import admin_required, rate_limit
 
 api_key_manager = APIKeyManager()
 # Create blueprint for karaoke item routes
@@ -139,6 +140,8 @@ def get_items(session_id):
         }), 500
 
 @karaoke_item_bp.route("/sessions/<session_id>/items", methods=["POST"])
+@rate_limit("add-song-minute", 15, 60)
+@rate_limit("add-song-hour", 60, 3600)  # guests at one party often share an IP
 def add_item(session_id):
     """Add a new karaoke item to a session"""
     try:
@@ -339,6 +342,7 @@ def get_item(session_id, item_id):
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/items/<item_id>", methods=["PUT"])
+@admin_required
 def update_item(session_id, item_id):
     """Update a karaoke item"""
     try:
@@ -472,6 +476,7 @@ def update_item(session_id, item_id):
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/items/<item_id>", methods=["DELETE"])
+@admin_required
 def delete_item(session_id, item_id):
     """Delete a karaoke item from a session"""
     try:
@@ -524,6 +529,7 @@ def delete_item(session_id, item_id):
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/items/<item_id>/toggle", methods=["PATCH"])
+@admin_required
 def toggle_item_completion(session_id, item_id):
     """Toggle completion status of a karaoke item"""
     try:
@@ -597,6 +603,11 @@ def toggle_item_completion(session_id, item_id):
 
 
 @karaoke_item_bp.route("/sessions/<session_id>/reorder", methods=["POST"])
+@admin_required
+def reorder_session_route(session_id):
+    return reorder_session_items(session_id)
+
+
 def reorder_session_items(session_id):
     """Reorder items in a karaoke session based on fairness rules"""
     try:
