@@ -4,12 +4,29 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import unittest
+from unittest.mock import Mock, patch
 from flask import Flask
 from utilities.db import mongo, init_db
 from utilities import security
 from routes.karaoke_routes import karaoke_bp
 from routes.karaoke_item_routes import karaoke_item_bp
 from pymongo.errors import ConnectionFailure
+
+
+RICK_ROLL = "Rick Astley - Never Gonna Give You Up (Karaoke Version)"
+
+
+def fake_youtube(url, params=None, timeout=None):
+    """Stands in for the YouTube API, so tests need no key and use no quota"""
+    if url.endswith("/videos"):
+        items = [] if params["id"] == "wrong_url__" else [{"snippet": {"title": RICK_ROLL}}]
+    elif "dfjsfhsfdfu" in params["q"]:
+        items = []
+    elif "Never Gonna Give You Up" in params["q"]:
+        items = [{"id": {"videoId": "8leAAwMIigI"}, "snippet": {"title": RICK_ROLL}}]
+    else:
+        items = [{"id": {"videoId": "abcdefghijk"}, "snippet": {"title": params["q"]}}]
+    return Mock(json=lambda: {"items": items})
 
 
 class BaseKaraokeTestCase(unittest.TestCase):
@@ -34,6 +51,13 @@ class BaseKaraokeTestCase(unittest.TestCase):
     def setUp(self):
         security._windows.clear()  # every test starts with fresh rate limits
 
+        patcher = patch("routes.karaoke_item_routes.requests.get", side_effect=fake_youtube)
+        self.youtube = patcher.start()
+        self.addCleanup(patcher.stop)
+        key_patcher = patch("routes.karaoke_item_routes.api_key_manager.get_key", return_value="test-key")
+        key_patcher.start()
+        self.addCleanup(key_patcher.stop)
+
         # Create the test client
         self.app = self.test_app.test_client()
 
@@ -47,6 +71,7 @@ class BaseKaraokeTestCase(unittest.TestCase):
                 mongo.cx.admin.command('ping')
                 # Clear all collections in the test database
                 mongo.db.karaoke.delete_many({})
+                mongo.db.youtube_cache.delete_many({})
         except ConnectionFailure:
             self.fail("MongoDB connection failed. Make sure MongoDB is running.")
 

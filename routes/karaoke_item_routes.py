@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 import requests
 from flask import Blueprint, request, jsonify
 from bson import ObjectId
@@ -9,6 +11,8 @@ import re
 from utilities.db import get_mongo
 from utilities.orderer import reorder_items
 from utilities.security import admin_required, rate_limit
+
+SEARCH_CACHE_LIFETIME = timedelta(days=7)
 
 api_key_manager = APIKeyManager()
 # Create blueprint for karaoke item routes
@@ -68,10 +72,14 @@ def search_youtube_video(title, artist=""):
     """
     Search for a YouTube karaoke video using the title and optional artist.
     Returns a tuple (video_url, video_title) for the first result, or None if no results or errors.
+    Results are cached for a week, because each real search uses up scarce daily quota.
     """
-    query = f"{title} {artist} karaoke".strip()
-    if not query:
-        return None
+    query = " ".join(f"{title} {artist} karaoke".split())
+    cache = get_mongo().db.youtube_cache
+    cached = cache.find_one({"_id": query.casefold()})
+    if cached:
+        return cached["video_url"], cached["title"]
+
     url = "https://www.googleapis.com/youtube/v3/search"
     params = {
         "part": "snippet",
@@ -89,6 +97,11 @@ def search_youtube_video(title, artist=""):
             video_id = item["id"]["videoId"]
             video_title = item["snippet"]["title"]
             video_url = f"https://www.youtube.com/watch?v={video_id}"
+            cache.replace_one({"_id": query.casefold()}, {
+                "video_url": video_url,
+                "title": video_title,
+                "expires_at": datetime.now(timezone.utc) + SEARCH_CACHE_LIFETIME
+            }, upsert=True)
             return video_url, video_title
         return None
     except (requests.RequestException, ValueError):
@@ -182,6 +195,12 @@ def add_item(session_id):
             return jsonify({
                 "success": False,
                 "error": "Title must be 200 characters or less"
+            }), 400
+
+        if len(artist) > 200:
+            return jsonify({
+                "success": False,
+                "error": "Artist must be 200 characters or less"
             }), 400
 
         # New logic: Process video_url and title with API integration
