@@ -4,7 +4,7 @@ from bson import ObjectId
 from pymongo.errors import PyMongoError
 
 from utilities.api_key_manager import APIKeyManager
-from utilities.models import create_karaoke_item
+from utilities.models import create_karaoke_item, live_session
 import re
 from utilities.db import get_mongo
 from utilities.orderer import reorder_items
@@ -106,7 +106,7 @@ def get_items(session_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -246,7 +246,7 @@ def add_item(session_id):
         mongo = get_mongo()
 
         # Check if session exists
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
         if not session:
             return jsonify({
                 "success": False,
@@ -257,7 +257,7 @@ def add_item(session_id):
         new_item = create_karaoke_item(username, final_video_url, final_title)
 
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id)},
+            live_session(session_id),
             {"$push": {"items": new_item}}
         )
 
@@ -304,7 +304,7 @@ def get_item(session_id, item_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -361,7 +361,7 @@ def update_item(session_id, item_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -432,7 +432,7 @@ def update_item(session_id, item_id):
             }), 400
 
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id), "items.id": item_id},
+            {**live_session(session_id), "items.id": item_id},
             {"$set": update_fields}
         )
 
@@ -451,7 +451,7 @@ def update_item(session_id, item_id):
             }), 500
 
         # Get updated item
-        updated_session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        updated_session = mongo.db.karaoke.find_one(live_session(session_id))
         updated_item = None
         for item in updated_session.get("items", []):
             if item["id"] == item_id:
@@ -488,7 +488,7 @@ def delete_item(session_id, item_id):
 
         mongo = get_mongo()
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id)},
+            live_session(session_id),
             {"$pull": {"items": {"id": item_id}}}
         )
 
@@ -540,7 +540,7 @@ def toggle_item_completion(session_id, item_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -564,7 +564,7 @@ def toggle_item_completion(session_id, item_id):
         # Toggle the status
         new_status = not current_status
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id), "items.id": item_id},
+            {**live_session(session_id), "items.id": item_id},
             {"$set": {"items.$.is_completed": new_status}}
         )
 
@@ -618,7 +618,7 @@ def reorder_session_items(session_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -631,7 +631,7 @@ def reorder_session_items(session_id):
 
         # Update the session with reordered items
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id)},
+            live_session(session_id),
             {"$set": {"items": reordered_items}}
         )
 

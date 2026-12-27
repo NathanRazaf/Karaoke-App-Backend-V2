@@ -11,7 +11,7 @@ def init_db(app):
     app.config.setdefault('MONGO_URI', os.getenv('MONGO_URI', default_uri))
 
     # Initialize PyMongo with the app
-    mongo.init_app(app)
+    mongo.init_app(app, tz_aware=True)
 
     return mongo
 

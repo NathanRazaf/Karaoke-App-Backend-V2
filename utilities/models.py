@@ -1,5 +1,5 @@
 # MongoDB JSON Schema for validation
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import random
 import string
 from bson import ObjectId
@@ -104,6 +104,11 @@ def create_karaoke_item(username, video_url, title, is_completed=False):
     }
 
 
+def live_session(session_id):
+    """Query for a session that hasn't expired (MongoDB can take a minute to delete expired ones)"""
+    return {"_id": ObjectId(session_id), "expires_at": {"$gt": datetime.now(timezone.utc)}}
+
+
 def public_session(session):
     """The only session fields that may leave the server (never the password hash or tokens)"""
     return {
@@ -118,7 +123,7 @@ def public_session(session):
 
 def create_karaoke_session(title, admin_password, access_code=None, items=None, mongo_db=None):
     """Helper function to create a karaoke session"""
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     expires_at = now + timedelta(hours=24)
 
     if not access_code:

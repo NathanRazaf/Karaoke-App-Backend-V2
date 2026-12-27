@@ -1,8 +1,9 @@
+from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify
 from bson import ObjectId
 from pymongo.errors import PyMongoError, DuplicateKeyError
 from werkzeug.security import check_password_hash
-from utilities.models import create_karaoke_session, public_session, MAX_PASSWORD_LENGTH
+from utilities.models import create_karaoke_session, live_session, public_session, MAX_PASSWORD_LENGTH
 from utilities.db import get_mongo
 from utilities.security import admin_required, issue_admin_token, rate_limit, session_key
 
@@ -21,7 +22,7 @@ def get_session(session_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
 
         if not session:
             return jsonify({
@@ -57,7 +58,10 @@ def get_session_by_code(access_code):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"access_code": access_code.upper()})
+        session = mongo.db.karaoke.find_one({
+            "access_code": access_code.upper(),
+            "expires_at": {"$gt": datetime.now(timezone.utc)}
+        })
 
         if not session:
             return jsonify({
@@ -208,7 +212,7 @@ def admin_login(session_id):
             }), 400
 
         mongo = get_mongo()
-        session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        session = mongo.db.karaoke.find_one(live_session(session_id))
         if not session:
             return jsonify({
                 "success": False,
@@ -223,7 +227,7 @@ def admin_login(session_id):
                 "error": "Incorrect admin password"
             }), 401
 
-        token, expires_at = issue_admin_token(session_id)
+        token, expires_at = issue_admin_token(session)
         return jsonify({
             "success": True,
             "data": {"token": token, "expires_at": expires_at.isoformat()}
@@ -270,7 +274,7 @@ def update_session(session_id):
 
         mongo = get_mongo()
         result = mongo.db.karaoke.update_one(
-            {"_id": ObjectId(session_id)},
+            live_session(session_id),
             {"$set": {"title": title}}
         )
 
@@ -281,7 +285,7 @@ def update_session(session_id):
             }), 404
 
         # Get updated session
-        updated_session = mongo.db.karaoke.find_one({"_id": ObjectId(session_id)})
+        updated_session = mongo.db.karaoke.find_one(live_session(session_id))
 
         return jsonify({
             "success": True,
@@ -312,7 +316,7 @@ def delete_session(session_id):
             }), 400
 
         mongo = get_mongo()
-        result = mongo.db.karaoke.delete_one({"_id": ObjectId(session_id)})
+        result = mongo.db.karaoke.delete_one(live_session(session_id))
 
         if result.deleted_count == 0:
             return jsonify({

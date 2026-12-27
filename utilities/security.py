@@ -12,6 +12,7 @@ from bson import ObjectId
 from flask import jsonify, request
 
 from utilities.db import get_mongo
+from utilities.models import live_session
 
 TOKEN_LIFETIME = timedelta(hours=12)
 MAX_TOKENS_PER_SESSION = 20  # oldest login is dropped beyond this
@@ -21,12 +22,12 @@ def _hash_token(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def issue_admin_token(session_id):
+def issue_admin_token(session):
     """Create an admin token for a session. Only its hash is stored."""
     token = secrets.token_urlsafe(32)
-    expires_at = datetime.now(timezone.utc) + TOKEN_LIFETIME
+    expires_at = min(datetime.now(timezone.utc) + TOKEN_LIFETIME, session["expires_at"])
     get_mongo().db.karaoke.update_one(
-        {"_id": ObjectId(session_id)},
+        {"_id": session["_id"]},
         {"$push": {"admin_tokens": {
             "$each": [{"hash": _hash_token(token), "expires_at": expires_at}],
             "$slice": -MAX_TOKENS_PER_SESSION,
@@ -44,7 +45,7 @@ def admin_required(view):
 
         token = request.headers.get("Authorization", "").removeprefix("Bearer ")
         authorized = token and get_mongo().db.karaoke.find_one({
-            "_id": ObjectId(session_id),
+            **live_session(session_id),
             "admin_tokens": {"$elemMatch": {
                 "hash": _hash_token(token),
                 "expires_at": {"$gt": datetime.now(timezone.utc)},
