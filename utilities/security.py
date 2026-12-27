@@ -1,5 +1,6 @@
 """Admin tokens and rate limiting."""
 import hashlib
+import ipaddress
 import math
 import os
 import secrets
@@ -60,9 +61,16 @@ def admin_required(view):
 def client_ip():
     # Behind Railway's proxy remote_addr is the proxy itself. Elsewhere clients could
     # fake this header, so it is only trusted there.
+    address = request.remote_addr
     if os.getenv("RAILWAY_ENVIRONMENT_NAME"):
-        return request.headers.get("X-Real-IP", request.remote_addr)
-    return request.remote_addr
+        address = request.headers.get("X-Real-IP", address)
+    try:
+        if ipaddress.ip_address(address).version == 6:
+            # One IPv6 connection can pick from billions of addresses, but they share a /64
+            return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    except ValueError:
+        pass
+    return address
 
 
 def session_key():

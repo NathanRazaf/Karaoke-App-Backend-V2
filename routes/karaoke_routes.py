@@ -3,9 +3,11 @@ from flask import Blueprint, request, jsonify
 from bson import ObjectId
 from pymongo.errors import PyMongoError, DuplicateKeyError
 from werkzeug.security import check_password_hash
-from utilities.models import create_karaoke_session, live_session, public_session, MAX_PASSWORD_LENGTH
+from utilities.models import create_karaoke_session, is_guessable, live_session, public_session, MAX_PASSWORD_LENGTH
 from utilities.db import get_mongo
-from utilities.security import admin_required, issue_admin_token, rate_limit, session_key
+from utilities.security import admin_required, hit, issue_admin_token, rate_limit, session_key, too_many_requests
+
+WRONG_CODE_LIMIT = (40, 600)  # wrong codes, seconds
 
 # Create blueprint for karaoke session routes
 karaoke_bp = Blueprint('karaoke', __name__)
@@ -57,6 +59,12 @@ def get_session_by_code(access_code):
                 "error": "Access code must be 6 characters"
             }), 400
 
+        # The code is all a guest needs, so wrong ones are limited. Right ones never count, which
+        # lets a whole room join from one address. Pages that are already open use the session ID.
+        wait = hit("wrong-code", *WRONG_CODE_LIMIT, count=False)
+        if wait:
+            return too_many_requests(wait, "Too many wrong codes from this network.")
+
         mongo = get_mongo()
         session = mongo.db.karaoke.find_one({
             "access_code": access_code.upper(),
@@ -64,6 +72,7 @@ def get_session_by_code(access_code):
         })
 
         if not session:
+            hit("wrong-code", *WRONG_CODE_LIMIT)
             return jsonify({
                 "success": False,
                 "error": "Session not found with this access code"
@@ -138,7 +147,7 @@ def create_session():
             max_retries = 5
             for attempt in range(max_retries):
                 try:
-                    new_session = create_karaoke_session(title, password, mongo_db=mongo.db)
+                    new_session = create_karaoke_session(title, password, mongo.db)
                     result = mongo.db.karaoke.insert_one(new_session)
                     break
                 except DuplicateKeyError:
@@ -156,6 +165,12 @@ def create_session():
                     "error": "Access code must be 6 characters"
                 }), 400
 
+            if is_guessable(access_code):
+                return jsonify({
+                    "success": False,
+                    "error": "That access code is too easy to guess. Please choose another."
+                }), 400
+
             # Check if access code already exists
             existing_session = mongo.db.karaoke.find_one({"access_code": access_code})
             if existing_session:
@@ -164,7 +179,7 @@ def create_session():
                     "error": "Access code already exists"
                 }), 400
 
-            new_session = create_karaoke_session(title, password, access_code=access_code, mongo_db=mongo.db)
+            new_session = create_karaoke_session(title, password, mongo.db, access_code=access_code)
             # Insert the new session into the database
             result = mongo.db.karaoke.insert_one(new_session)
 

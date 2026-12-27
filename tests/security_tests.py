@@ -160,6 +160,52 @@ class SecurityTestCase(BaseKaraokeTestCase):
             self.assert_response_error(self.app.post(path, json={"username": "x"}), 400)
         self.assert_response_error(self.app.post(path, json={"username": "x"}), 429)
 
+    def look_up(self, code, address="127.0.0.1"):
+        return self.app.get(f"/api/sessions/by-code/{code}", environ_base={"REMOTE_ADDR": address})
+
+    def session_code(self):
+        return self.app.get(f"/api/sessions/{self.session_id}").get_json()["data"]["access_code"]
+
+    def test_guessing_codes_is_stopped(self):
+        code = self.session_code()
+        wrong = "102938" if code != "102938" else "102939"
+        for _ in range(40):
+            self.assert_response_error(self.look_up(wrong), 404)
+        # From here a guesser can't tell right from wrong
+        self.assert_response_error(self.look_up(wrong), 429)
+        self.assert_response_error(self.look_up(code), 429)
+        # Guests who are already in carry on, and other addresses aren't affected
+        self.assert_response_success(self.app.get(f"/api/sessions/{self.session_id}"))
+        self.create_karaoke_item(self.session_id)
+        self.assert_response_success(self.look_up(code, "10.0.0.1"))
+
+    def test_a_room_with_typos_can_still_join(self):
+        code = self.session_code()
+        wrong = "102938" if code != "102938" else "102939"
+        for _ in range(30):  # every guest mistypes once, then joins and reloads the page twice
+            self.assert_response_error(self.look_up(wrong), 404)
+            for _ in range(3):
+                self.assert_response_success(self.look_up(code))
+
+    def test_ipv6_addresses_of_one_connection_count_as_one(self):
+        wrong = "102938" if self.session_code() != "102938" else "102939"
+        for i in range(40):
+            self.look_up(wrong, f"2001:db8:1:2::{i:x}")
+        self.assert_response_error(self.look_up(wrong, "2001:db8:1:2:ffff::1"), 429)
+        self.assert_response_error(self.look_up(wrong, "2001:db8:1:3::1"), 404)
+
+    def test_easy_codes_are_refused(self):
+        for code in ("000000", "121212", "123123", "123456", "567890", "654321"):
+            response = self.app.post("/api/sessions", json={
+                "title": "Easy", "admin_password": PASSWORD, "access_code": code})
+            self.assertIn("too easy", self.assert_response_error(response, 400)["error"])
+        response = self.app.post("/api/sessions", json={
+            "title": "Fine", "admin_password": PASSWORD, "access_code": "482913"})
+        self.assert_response_success(response, 201)
+
+    def test_generated_codes_are_six_digits(self):
+        self.assertRegex(self.session_code(), r"^[0-9]{6}$")
+
 
 if __name__ == "__main__":
     import unittest

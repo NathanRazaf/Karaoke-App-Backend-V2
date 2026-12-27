@@ -1,7 +1,6 @@
 # MongoDB JSON Schema for validation
 from datetime import datetime, timedelta, timezone
-import random
-import string
+import secrets
 from bson import ObjectId
 from werkzeug.security import generate_password_hash
 
@@ -76,17 +75,16 @@ KARAOKE_SCHEMA = {
 }
 
 
+def is_guessable(code):
+    """Codes that someone guessing would try first: 111111, 121212, 123123, 123456, 654321..."""
+    return len(set(code)) <= 2 or code[:3] == code[3:] or code in "01234567890" or code in "09876543210"
+
+
 def generate_access_code(mongo_db, max_attempts=100):
-    """Generate a unique 6-character access code with only numbers"""
-    characters = string.digits
-
+    """Generate a unique 6-digit access code"""
     for _ in range(max_attempts):
-        # Generate a 6-character code
-        code = ''.join(random.choices(characters, k=6))
-
-        # Check if code already exists
-        existing = mongo_db.karaoke.find_one({"access_code": code})
-        if not existing:
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        if not is_guessable(code) and not mongo_db.karaoke.find_one({"access_code": code}):
             return code
 
     # If we couldn't generate a unique code after max_attempts, raise an error
@@ -121,20 +119,13 @@ def public_session(session):
     }
 
 
-def create_karaoke_session(title, admin_password, access_code=None, items=None, mongo_db=None):
+def create_karaoke_session(title, admin_password, mongo_db, access_code=None, items=None):
     """Helper function to create a karaoke session"""
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(hours=24)
 
     if not access_code:
-        # Generate unique access code if mongo_db is provided
-        if mongo_db is not None:
-            access_code = generate_access_code(mongo_db)
-        else:
-            # Fallback for cases where mongo_db is not available (like tests)
-            # Generate a random code without uniqueness check
-            characters = string.ascii_uppercase + string.digits
-            access_code = ''.join(random.choices(characters, k=6))
+        access_code = generate_access_code(mongo_db)
 
     return {
         "title": title,
