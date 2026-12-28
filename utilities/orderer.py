@@ -30,11 +30,13 @@ def assert_correct_order(items, check_duplicate_titles=True):
     return True
 
 
-def reorder_items(items):
+def reorder_items(items, singing=None):
     """
     Two-pass approach:
     1. Priority queue for fair ordering
     2. Simple duplicate fixing by moving duplicate items away from each other
+
+    singing is the ID of the song being sung: it counts as its singer's turn and stays first.
     """
     if not items:
         return items
@@ -42,6 +44,8 @@ def reorder_items(items):
     # Separate completed and pending items
     completed_items = [item for item in items if item.get('is_completed', False)]
     pending_items = [item for item in items if not item.get('is_completed', False)]
+    completed_items += [item for item in pending_items if singing and item['id'] == singing]
+    pending_items = [item for item in pending_items if not singing or item['id'] != singing]
 
     if not pending_items:
         return completed_items
@@ -86,23 +90,16 @@ def reorder_items(items):
     result = completed_items + ordered_pending_items
 
     # Second pass: Fix duplicates by moving duplicate items away from each other
-    result = fix_duplicates(result)
+    result = fix_duplicates(result, len(completed_items))
 
     return result
 
 
-def fix_duplicates(items):
+def fix_duplicates(items, first_non_completed):
     """
     Go through list pair by pair, try to move duplicates away.
     """
     result = items.copy()
-
-    # Find first non-completed position
-    first_non_completed = 0
-    for i, item in enumerate(result):
-        if not item.get('is_completed', False):
-            first_non_completed = i
-            break
 
     # Go through the list looking for consecutive duplicates
     i = first_non_completed

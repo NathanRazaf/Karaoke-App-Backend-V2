@@ -21,7 +21,9 @@ app = Flask(__name__)
 
 # The sites whose pages may call this API, separated by commas
 allowed_origins = os.getenv("ALLOWED_ORIGINS") or "http://localhost:5173,http://127.0.0.1:5173"
-CORS(app, origins=[origin.strip().rstrip("/") for origin in allowed_origins.split(",") if origin.strip()])
+# max_age: browsers ask permission before requests with a guest ID; once in a while is enough, not every time
+CORS(app, origins=[origin.strip().rstrip("/") for origin in allowed_origins.split(",") if origin.strip()],
+     max_age=7200)
 
 app.config["MONGO_URI"] = mongo_uri()
 mongo = init_db(app)

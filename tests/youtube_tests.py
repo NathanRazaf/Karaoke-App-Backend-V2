@@ -103,9 +103,10 @@ class YouTubeTestCase(BaseKaraokeTestCase):
         self.app.post(f"/api/sessions/{self.session_id}/items", json={"username": "SecretSinger", "title": "Africa"})
         found = self.suggest("africa")
         self.assertEqual(len(found), 1)
-        self.assertEqual(set(found[0]), {"title", "video_url"})
+        self.assertEqual(set(found[0]), {"title", "video_url", "duration"})
         # Not even stored: no singer, session or count that could leak later
-        self.assertEqual(set(mongo.db.songs.find_one()), {"_id", "title", "video_url", "search", "expires_at"})
+        self.assertEqual(set(mongo.db.songs.find_one()), 
+                         {"_id", "title", "video_url", "duration", "search", "expires_at"})
         self.assertNotIn("SecretSinger", str(list(mongo.db.songs.find())))
         self.assertEqual(self.suggest("SecretSinger") + self.suggest("Test Karaoke Session"), [])
 

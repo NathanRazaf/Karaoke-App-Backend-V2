@@ -63,7 +63,7 @@ class SecurityTestCase(BaseKaraokeTestCase):
     def test_admin_actions_rejected_with_expired_token(self):
         headers = self.admin_headers(self.session_id)
         mongo.db.karaoke.update_one({"_id": ObjectId(self.session_id)}, {"$set": {
-            "admin_tokens.0.expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)}})
+            "admin_tokens.$[].expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)}})
         self.assert_all_rejected(headers)
 
     def test_admin_actions_accepted_with_valid_token(self):

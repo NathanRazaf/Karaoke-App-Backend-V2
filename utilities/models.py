@@ -1,7 +1,9 @@
-# MongoDB JSON Schema for validation
+"""What sessions and songs look like, in the database and in answers"""
 from datetime import datetime, timedelta, timezone
+import re
 import secrets
 from bson import ObjectId
+from flask import request
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 
@@ -18,73 +20,11 @@ def is_admin_password(session, password):
     except (VerificationError, InvalidHashError):
         return False
 
-KARAOKE_SCHEMA = {
-    "$jsonSchema": {
-        "bsonType": "object",
-        "required": ["title", "created_at", "items", "access_code", "expires_at"],
-        "properties": {
-            "title": {
-                "bsonType": "string",
-                "minLength": 1, 
-                "maxLength": 100,
-                "description": "Title of the karaoke session"
-            },
-            "admin_password_hash": {
-                "bsonType": "string",
-                "description": "Salted hash of the admin password"
-            },
-            "created_at": {
-                "bsonType": "date",
-                "description": "Creation timestamp"
-            },
-            "expires_at": {
-                "bsonType": "date",
-                "description": "Expiration timestamp (24 hours after creation)"
-            },
-            "access_code": {
-                "bsonType": "string",
-                "minLength": 6,
-                "maxLength": 6,
-                "description": "6-character unique access code"
-            },
-            "items": {
-                "bsonType": "array",
-                "description": "Array of karaoke items",
-                "items": {
-                    "bsonType": "object",
-                    "required": ["id", "username", "video_url", "title", "is_completed"],
-                    "properties": {
-                        "id": {
-                            "bsonType": "string",
-                            "description": "Unique identifier for the item"
-                        },
-                        "username": {
-                            "bsonType": "string",
-                            "minLength": 1,
-                            "maxLength": 50,
-                            "description": "Username of the person"
-                        },
-                        "video_url": {
-                            "bsonType": "string",
-                            "pattern": "^https?://.*youtube.*",
-                            "description": "YouTube video URL"
-                        },
-                        "title": {
-                            "bsonType": "string",
-                            "minLength": 1,
-                            "maxLength": 200,
-                            "description": "Title of the song"
-                        },
-                        "is_completed": {
-                            "bsonType": "bool",
-                            "description": "Whether the item is completed"
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+
+def sent_text(data, field):
+    """A text field of a request, without spaces around it. Anything that isn't text counts as empty."""
+    value = data.get(field) if isinstance(data, dict) else None
+    return value.strip() if isinstance(value, str) else ""
 
 
 def is_valid_new_id(value):
@@ -108,15 +48,41 @@ def generate_access_code(mongo_db, max_attempts=100):
     raise ValueError("Unable to generate unique access code after maximum attempts")
 
 
-def create_karaoke_item(username, video_url, title, is_completed=False, item_id=None):
+def create_karaoke_item(username, video_url, title, is_completed=False, item_id=None, guest_id=None):
     """Helper function to create a karaoke item"""
     return {
         "id": item_id or str(ObjectId()),
         "username": username,
         "video_url": video_url,
         "title": title,
-        "is_completed": is_completed
+        "is_completed": is_completed,
+        **({"guest_id": guest_id} if guest_id else {})
     }
+
+
+def guest_id():
+    """The random ID of the browser asking. It only marks its own songs as "mine" and gives no rights."""
+    value = request.headers.get("X-Guest-Id", "")
+    return value if re.fullmatch(r"[0-9a-f]{24,64}", value) else None
+
+
+def public_item(item):
+    """The only song fields that may leave the server. Guest IDs never do."""
+    shown = {field: item[field] for field in ("id", "username", "video_url", "title", "is_completed")}
+    if item.get("guest_id") and item["guest_id"] == guest_id():
+        shown["mine"] = True
+    return shown
+
+
+def public_items(session):
+    """Sung songs, the one being sung, the one about to start, then the others in order"""
+    starting = (session.get("starting") or {}).get("id")
+
+    def place(item):
+        if item["is_completed"]:
+            return 0
+        return 1 if item["id"] == session.get("now_singing") else 2 if item["id"] == starting else 3
+    return [public_item(item) for item in sorted(session.get("items", []), key=place)]
 
 
 def live_session(session_id):
@@ -126,13 +92,20 @@ def live_session(session_id):
 
 def public_session(session):
     """The only session fields that may leave the server (never the password hash or tokens)"""
+    starting = session.get("starting")
     return {
         "_id": str(session["_id"]),
         "title": session["title"],
         "access_code": session["access_code"],
         "created_at": session["created_at"].isoformat(),
         "expires_at": session["expires_at"].isoformat(),
-        "items": session.get("items", [])
+        "items": public_items(session),
+        "now_singing": session.get("now_singing"),
+        # Seconds left, not a time: the clocks of phones and computers aren't all right
+        "starting": starting and {
+            "id": starting["id"],
+            "seconds": max(0, round((starting["at"] - datetime.now(timezone.utc)).total_seconds(), 2))
+        }
     }
 
 

@@ -27,17 +27,21 @@ def fake_youtube_without_searches(url, params=None, timeout=None):
 def fake_youtube(url, params=None, timeout=None):
     """Stands in for the YouTube API, so tests need no key and use no quota"""
     if url.endswith("/videos"):
-        items = [] if params["id"] == "wrong_url__" else [{
-            "snippet": {"title": RICK_ROLL},
-            "status": {"privacyStatus": "unlisted" if params["id"] == "unlisted_id" else "public"}
-        }]
+        items = [{
+            "id": video_id,
+            "snippet": {"title": RICK_ROLL, "channelTitle": "Sing King"},
+            "status": {"privacyStatus": "unlisted" if video_id == "unlisted_id" else "public"},
+            "contentDetails": {"duration": "PT3M33S"}
+        } for video_id in params["id"].split(",") if video_id != "wrong_url__"]
     elif "dfjsfhsfdfu" in params["q"]:
         items = []
     elif "Never Gonna Give You Up" in params["q"]:
         items = [{"id": {"videoId": "8leAAwMIigI"}, "snippet": {"title": RICK_ROLL}}]
     else:
-        video_id = hashlib.sha256(params["q"].casefold().encode()).hexdigest()[:11]  # one per song
-        items = [{"id": {"videoId": video_id}, "snippet": {"title": params["q"]}}]
+        video_id = hashlib.sha256(params["q"].casefold().encode()).hexdigest()  # different for every song
+        items = [{"id": {"videoId": video_id[n:n + 11]}, "snippet": {
+            "title": params["q"] + (f" &amp; version {n + 1}" if n else ""), "channelTitle": f"Channel {n + 1}"
+        }} for n in range(params["maxResults"])]
     return Mock(status_code=200, json=lambda: {"items": items})
 
 

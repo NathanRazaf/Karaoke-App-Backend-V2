@@ -10,8 +10,9 @@ from functools import wraps
 from threading import Lock
 
 from bson import ObjectId
-from flask import jsonify, request
+from flask import request
 
+from utilities.answers import fail
 from utilities.db import get_mongo
 from utilities.models import live_session
 
@@ -42,7 +43,7 @@ def admin_required(view):
     @wraps(view)
     def wrapper(session_id, *args, **kwargs):
         if not ObjectId.is_valid(session_id):
-            return jsonify({"success": False, "error": "Invalid session ID format"}), 400
+            return fail("invalid_id", "Invalid session ID format")
 
         token = request.headers.get("Authorization", "").removeprefix("Bearer ")
         authorized = token and get_mongo().db.karaoke.find_one({
@@ -53,7 +54,7 @@ def admin_required(view):
             }},
         }, {"_id": 1})
         if not authorized:
-            return jsonify({"success": False, "error": "Admin login required"}), 401
+            return fail("login_required", "Admin login required", 401)
         return view(session_id, *args, **kwargs)
     return wrapper
 
@@ -85,12 +86,10 @@ _windows = {}  # (name, key) -> (reset time, request count)
 _lock = Lock()
 
 
-def too_many_requests(wait, reason="Too many attempts."):
+def too_many_requests(wait, code="too_many_requests", reason="Too many attempts."):
     delay = f"{wait} seconds" if wait <= 90 else f"{math.ceil(wait / 60)} minutes"
-    return jsonify({
-        "success": False,
-        "error": f"{reason} Please try again in {delay}."
-    }), 429, {"Retry-After": str(wait)}
+    # In the body too: pages on another site can't read the header
+    return *fail(code, f"{reason} Please try again in {delay}.", 429, retry_after=wait), {"Retry-After": str(wait)}
 
 
 def hit(name, limit, seconds, key=client_ip, count=True):
@@ -109,12 +108,12 @@ def hit(name, limit, seconds, key=client_ip, count=True):
     return math.ceil(reset - now) if used >= limit else 0
 
 
-def rate_limit(name, limit, seconds, key=client_ip):
+def rate_limit(name, limit, seconds, key=client_ip, code="too_many_requests"):
     """Allow `limit` requests per `seconds` for each key; answer 429 beyond that."""
     def decorator(view):
         @wraps(view)
         def wrapper(*args, **kwargs):
             wait = hit(name, limit, seconds, key)
-            return too_many_requests(wait) if wait else view(*args, **kwargs)
+            return too_many_requests(wait, code) if wait else view(*args, **kwargs)
         return wrapper
     return decorator
